@@ -53,3 +53,24 @@ def test_untrained_model_has_exact_prefault_state(tiny, tmp_path):
     out = compute_smooth_margin_sensitivity(model, cfg, alpha_grid=np.array([0.25, 0.75]),
                                             tc_grid=np.array([0.6, 1.2]), verbose=False)
     assert all(np.all(np.isfinite(a)) for a in out[2:5])
+
+
+def test_clearing_boundary_reports_slope_or_reason(tiny, tmp_path):
+    from es_pinns import clearing_boundary
+
+    config, system, cfg, X, Y = tiny
+    gen = ODEDataGenerator(system, cfg)
+    gen.save(X, Y, tmp_path)
+    import pickle
+    params = pickle.load(open(tmp_path / f"pinn_params_{cfg.tag}.pkl", "rb"))
+    set_seed(0)
+    model = build_model("es_pinn", X, Y, params, system, config)
+    frame = clearing_boundary(model, cfg, [0.25, 0.75], t_clear_grid=np.linspace(0.5, 1.5, 6),
+                              h_t=1.0e-2)
+    assert list(frame.columns[:4]) == ["alpha", "cct_s", "dcct_dalpha", "status"]
+    assert set(frame["status"]) <= {"ok", "left_censored", "right_censored",
+                                    "ill_conditioned", "on_time_grid"}
+    ok = frame["status"].eq("ok")
+    assert np.allclose(frame.loc[ok, "dcct_dalpha"],
+                       -frame.loc[ok, "dmargin_dalpha"] / frame.loc[ok, "dmargin_dtclear"])
+    assert frame.loc[~ok, "dcct_dalpha"].isna().all()

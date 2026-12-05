@@ -295,3 +295,68 @@ def load_run_model(run_path: str | Path, method: str, config: dict):
     model.load(str(target), restore_data=False)
     model.eval()
     return model, system, cfg, target
+
+
+class Run:
+    """A trained model together with its power system and fault scenario.
+
+    Created by :func:`load_run`. ``model``, ``system`` and ``cfg`` are the
+    objects returned by :func:`load_run_model`, for use with the lower-level
+    functions of the package.
+    """
+
+    def __init__(self, path: Path, setup: str, method: str, model, system, cfg: FaultConfig,
+                 checkpoint: Path):
+        self.path = path
+        self.setup = setup
+        self.method = method
+        self.model = model
+        self.system = system
+        self.cfg = cfg
+        self.checkpoint = checkpoint
+
+    def __repr__(self) -> str:
+        return f"Run(setup={self.setup!r}, method={self.method!r}, path='{self.path}')"
+
+    def trajectory(self, alpha: float, t_clear: float):
+        """Learned rotor angles and speeds for one severity and clearing time."""
+        from es_pinns.simulation import run_pinn_case
+
+        return run_pinn_case(self.model, self.cfg, alpha, t_clear)
+
+    def reference_trajectory(self, alpha: float, t_clear: float):
+        """Reduced-ODE trajectory of the same case, for comparison."""
+        from es_pinns.simulation import run_ode_case
+
+        return run_ode_case(self.system, self.cfg, alpha, t_clear)
+
+    def clearing_boundary(self, alpha, t_clear_grid=None, **kwargs):
+        """CCT and boundary slope ``dCCT/dalpha`` per severity as a DataFrame.
+
+        See :func:`es_pinns.stability.clearing_boundary` for the method,
+        the ``status`` values and the keyword arguments.
+        """
+        from es_pinns.stability import clearing_boundary
+
+        return clearing_boundary(self.model, self.cfg, alpha, t_clear_grid, **kwargs)
+
+
+def load_run(path: str | Path, *, setup: str | None = None, method: str | None = None) -> Run:
+    """Load a trained run directory such as ``runs/case30_restore/es_pinn/seed0``.
+
+    The setup and method are read from ``report/config.json`` when present,
+    otherwise from the directory layout ``runs/<setup>/<method>/seed<k>``.
+    """
+    from es_pinns.config import load_config
+
+    path = Path(path).expanduser().resolve()
+    if not path.is_dir():
+        raise FileNotFoundError(f"No run directory at {path}")
+    recorded = {}
+    config_path = path / "report" / "config.json"
+    if config_path.exists():
+        recorded = json.loads(config_path.read_text())
+    setup = setup or recorded.get("setup") or path.parent.parent.name
+    method = method or recorded.get("method") or path.parent.name
+    model, system, cfg, checkpoint = load_run_model(path, method, load_config(setup))
+    return Run(path, setup, method, model, system, cfg, checkpoint)

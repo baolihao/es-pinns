@@ -3,7 +3,8 @@
 Evaluates seeds 0-4 of the full ES-PINN and the soft-chain, state-only
 hard-chain and w/o-residual ablations on one held-out protocol: trajectory
 RMSE and mIoU on the off-grid pairs of the dense grid, and hard-CCT MAE of
-root-refined learned boundaries against 1 ms reduced-ODE references.
+root-refined learned boundaries against 1 ms reduced-ODE references. The
+metrics themselves are defined in :mod:`es_pinns.experiments.benchmark`.
 """
 
 from __future__ import annotations
@@ -20,14 +21,23 @@ from typing import Iterable
 import numpy as np
 import pandas as pd
 import torch
-from scipy.integrate import solve_ivp
-from scipy.optimize import brentq
-from scipy.special import logsumexp
 
-from es_pinns.faults import FaultConfig, build_fault_dynamics, build_post_fault_y_red
+from es_pinns.experiments.benchmark import (
+    DENSE_ALPHA_GRID,
+    DENSE_T_CLEAR_GRID,
+    evaluate_cases,
+    grid_pairs,
+    heldout_severities,
+    learned_cct,
+    ode_reference_states,
+    protocol_mask,
+    reference_cct,
+    stability_map_miou,
+    trajectory_metrics,
+)
+from es_pinns.faults import FaultConfig
 from es_pinns.models.espinn import ESPINN
 from es_pinns.runs import seed_runs
-from es_pinns.simulation import run_ode_case, swing_rhs
 from es_pinns.system import PowerSystem
 
 REVISION = "causal-d2-exact-d1-fixed-gate-v1"
@@ -288,44 +298,6 @@ def _load_model(
     return model, system, cfg, train_alpha, train_tc, target
 
 
-def _membership(values: np.ndarray, nodes: np.ndarray, atol: float = 1e-10) -> np.ndarray:
-    values = np.asarray(values, dtype=float)
-    nodes = np.asarray(nodes, dtype=float)
-    return np.any(
-        np.isclose(values[:, None], nodes[None, :], atol=atol, rtol=0.0), axis=1
-    )
-
-
-def _grid_pairs(alpha_grid: np.ndarray, tc_grid: np.ndarray) -> np.ndarray:
-    alpha_mesh, tc_mesh = np.meshgrid(alpha_grid, tc_grid, indexing="ij")
-    return np.column_stack([alpha_mesh.ravel(), tc_mesh.ravel()])
-
-
-def _interpolate_states(t_source, values, t_target) -> np.ndarray:
-    t_source = np.asarray(t_source, dtype=float)
-    values = np.asarray(values, dtype=float)
-    t_target = np.asarray(t_target, dtype=float)
-    if len(t_source) == len(t_target) and np.allclose(
-        t_source, t_target, atol=1e-12, rtol=0.0
-    ):
-        return values
-    return np.column_stack([
-        np.interp(t_target, t_source, values[:, index])
-        for index in range(values.shape[1])
-    ])
-
-
-def _smooth_margin_batch(delta: np.ndarray, beta: float, eps: float) -> np.ndarray:
-    delta = np.asarray(delta, dtype=float)
-    pair_values = []
-    for gi in range(delta.shape[2]):
-        for gj in range(gi + 1, delta.shape[2]):
-            diff = delta[:, :, gi] - delta[:, :, gj]
-            pair_values.append(np.sqrt(diff * diff + eps * eps))
-    values = np.concatenate(pair_values, axis=1)
-    return logsumexp(beta * values, axis=1) / beta - np.pi
-
-
 def _load_or_compute_dense_reference(
     project_dir: Path,
     output_dir: Path,
@@ -336,7 +308,7 @@ def _load_or_compute_dense_reference(
     beta: float,
     eps: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Path]:
-    pairs = _grid_pairs(alpha_grid, tc_grid)
+    pairs = grid_pairs(alpha_grid, tc_grid)
     candidates = [
         project_dir / "results" / "tables" / "benchmark" /
         "reference_cache" / "case30_restore_ode_dense101_a101_tc101.npz",
@@ -375,32 +347,15 @@ def _load_or_compute_dense_reference(
 
     path = candidates[-1]
     path.parent.mkdir(parents=True, exist_ok=True)
-    t_eval = np.arange(0.0, cfg.t_total + 0.5 * cfg.dt, cfg.dt)
-    delta_rows, omega_rows, margin_rows = [], [], []
-    start = time.perf_counter()
-    for index, (alpha, tc) in enumerate(pairs, 1):
-        trajectory = run_ode_case(system, cfg, float(alpha), float(tc))
-        delta = _interpolate_states(trajectory.t, trajectory.delta, t_eval)
-        omega = _interpolate_states(trajectory.t, trajectory.omega, t_eval)
-        delta_rows.append(delta.astype(np.float32))
-        omega_rows.append(omega.astype(np.float32))
-        margin_rows.append(float(_smooth_margin_batch(delta[None], beta, eps)[0]))
-        if index == 1 or index % 250 == 0 or index == len(pairs):
-            print(f"[ODE DENSE] {index}/{len(pairs)} elapsed={time.perf_counter()-start:.1f}s")
-    delta_raw = np.stack(delta_rows)
-    omega = np.stack(omega_rows)
-    margin = np.asarray(margin_rows, dtype=np.float32)
+    t_eval, delta_raw, omega, margin = ode_reference_states(
+        system, cfg, pairs, beta=beta, eps=eps, label="dense101"
+    )
     np.savez_compressed(
         path, pairs=pairs, t=t_eval, delta_raw=delta_raw, omega=omega, margin=margin,
         beta=np.asarray(beta), smooth_abs_eps=np.asarray(eps),
     )
     print(f"[REFERENCE CACHE SAVED] {path}")
     return pairs, t_eval, delta_raw, omega, margin, path
-
-
-def _class_iou(pred: np.ndarray, ref: np.ndarray, cls: bool) -> float:
-    union = np.sum((pred == cls) | (ref == cls))
-    return np.nan if union == 0 else float(np.sum((pred == cls) & (ref == cls)) / union)
 
 
 def _evaluate_dense_run(
@@ -451,62 +406,25 @@ def _evaluate_dense_run(
     if not np.allclose(train_alpha, loaded_train_alpha) or not np.allclose(train_tc, loaded_train_tc):
         raise RuntimeError(f"Training-grid mismatch in {run_dir}")
 
-    alpha_train = _membership(pairs[:, 0], train_alpha)
-    tc_train = _membership(pairs[:, 1], train_tc)
-    heldout = ~(alpha_train & tc_train)
+    cases = evaluate_cases(
+        model.predict, pairs, t_eval, ode_delta, ode_omega, ode_margin,
+        train_alpha, train_tc, batch=case_batch, beta=beta, eps=eps,
+        label=f"DENSE {VARIANT_SPECS[variant]['label']} seed={seed}",
+    )
+    heldout = protocol_mask(cases, "main_offgrid")
     if int(heldout.sum()) != 7600:
         raise RuntimeError(f"Expected 7,600 held-out pairs, got {int(heldout.sum())}")
-
-    delta_sse = 0.0
-    delta_n = 0
-    omega_sse = 0.0
-    omega_n = 0
-    model_margin = np.empty(len(pairs), dtype=float)
-    n_time = len(t_eval)
-    start = time.perf_counter()
-
-    for begin in range(0, len(pairs), int(case_batch)):
-        end = min(begin + int(case_batch), len(pairs))
-        batch_pairs = pairs[begin:end]
-        n_case = len(batch_pairs)
-        X_query = np.column_stack([
-            np.tile(t_eval, n_case),
-            np.repeat(batch_pairs[:, 0], n_time),
-            np.repeat(batch_pairs[:, 1], n_time),
-        ])
-        delta_pred, omega_pred = model.predict(X_query)
-        delta_pred = delta_pred.reshape(n_case, n_time, -1)
-        omega_pred = omega_pred.reshape(n_case, n_time, -1)
-        model_margin[begin:end] = _smooth_margin_batch(delta_pred, beta, eps)
-
-        local = heldout[begin:end]
-        if np.any(local):
-            d_error = delta_pred[local] - ode_delta[begin:end][local]
-            w_error = omega_pred[local] - ode_omega[begin:end][local]
-            delta_sse += float(np.sum(d_error * d_error))
-            delta_n += int(d_error.size)
-            omega_sse += float(np.sum(w_error * w_error))
-            omega_n += int(w_error.size)
-        print(
-            f"[DENSE] {VARIANT_SPECS[variant]['label']} seed={seed} "
-            f"{end}/{len(pairs)} elapsed={time.perf_counter()-start:.1f}s"
-        )
-
-    map_model = model_margin[heldout] < 0.0
-    map_ode = ode_margin[heldout] < 0.0
-    miou = float(np.nanmean([
-        _class_iou(map_model, map_ode, True),
-        _class_iou(map_model, map_ode, False),
-    ]))
+    model_margin = cases["model_margin"].to_numpy(float)
+    metrics = trajectory_metrics(cases.loc[heldout])
     row = {
         "variant": variant,
         "label": VARIANT_SPECS[variant]["label"],
         "seed": seed,
         "n_trajectory_pairs": int(heldout.sum()),
         "n_map_pairs": int(heldout.sum()),
-        "delta_rmse_rad": float(np.sqrt(delta_sse / delta_n)),
-        "omega_rmse_pu": float(np.sqrt(omega_sse / omega_n)),
-        "mean_iou": miou,
+        "delta_rmse_rad": metrics["delta_rmse_rad"],
+        "omega_rmse_pu": metrics["omega_rmse_pu"],
+        "mean_iou": stability_map_miou(model_margin[heldout], ode_margin[heldout]),
         "checkpoint": str(target.resolve()),
     }
     matrix = model_margin.reshape(101, 101)
@@ -524,137 +442,6 @@ def _evaluate_dense_run(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return row, matrix
-
-
-def _first_transition_index(row: np.ndarray) -> int | None:
-    row = np.asarray(row, dtype=float)
-    if not np.all(np.isfinite(row)):
-        raise ValueError("Coarse margin row contains non-finite values")
-    stable = row < 0.0
-    if not stable[0]:
-        return None
-    transitions = np.where(stable[:-1] & (~stable[1:]))[0]
-    return None if len(transitions) == 0 else int(transitions[0])
-
-
-def _refine_first_crossing(
-    margin_fn, tc_grid: np.ndarray, coarse_row: np.ndarray, root_xtol: float
-) -> tuple[float, str, float, float]:
-    tc_grid = np.asarray(tc_grid, dtype=float)
-    j = _first_transition_index(coarse_row)
-    if j is None:
-        f_left = float(margin_fn(tc_grid[0]))
-        f_right = float(margin_fn(tc_grid[-1]))
-        if f_left >= 0.0:
-            return np.nan, "left_censored", np.nan, np.nan
-        if f_right < 0.0:
-            return np.inf, "right_censored", np.nan, np.nan
-        j = 0
-
-    lo_index, hi_index = int(j), int(j + 1)
-    f_lo = float(margin_fn(tc_grid[lo_index]))
-    f_hi = float(margin_fn(tc_grid[hi_index]))
-    while not (f_lo < 0.0 <= f_hi):
-        if f_lo >= 0.0 and lo_index > 0:
-            hi_index, f_hi = lo_index, f_lo
-            lo_index -= 1
-            f_lo = float(margin_fn(tc_grid[lo_index]))
-            continue
-        if f_hi < 0.0 and hi_index < len(tc_grid) - 1:
-            lo_index, f_lo = hi_index, f_hi
-            hi_index += 1
-            f_hi = float(margin_fn(tc_grid[hi_index]))
-            continue
-        if f_lo >= 0.0:
-            return np.nan, "left_censored", np.nan, np.nan
-        if f_hi < 0.0:
-            return np.inf, "right_censored", np.nan, np.nan
-        raise RuntimeError("Could not recover a stable-to-unstable bracket")
-
-    lo, hi = float(tc_grid[lo_index]), float(tc_grid[hi_index])
-    root = brentq(margin_fn, lo, hi, xtol=root_xtol, rtol=1e-12, maxiter=100)
-    return float(root), "finite", lo, hi
-
-
-class _HighResolutionODEHardMargin:
-    def __init__(self, system, cfg, alpha, ht, tc_max):
-        self.system = system
-        self.cfg = cfg
-        self.ht = float(ht)
-        self.t_eval = np.linspace(0.0, cfg.t_total, int(round(cfg.t_total / ht)) + 1)
-        self.cache = {}
-        x0 = np.concatenate([system.delta0, system.omega0])
-        dynamics = build_fault_dynamics(system, cfg, float(alpha))
-        self.Y_fault = dynamics.Y_fault
-        self.Pm_fault = dynamics.Pm_fault
-        self.Y_post = build_post_fault_y_red(system, cfg)
-        self.fault_solution = solve_ivp(
-            lambda t, x: swing_rhs(system, x, self.Y_fault, self.Pm_fault),
-            (cfg.t_fault, float(tc_max)),
-            x0,
-            dense_output=True,
-            rtol=1e-9,
-            atol=1e-11,
-            max_step=self.ht,
-        )
-        if not self.fault_solution.success:
-            raise RuntimeError(self.fault_solution.message)
-
-    def hard(self, t_clear):
-        tc = float(t_clear)
-        key = round(tc, 12)
-        if key in self.cache:
-            return self.cache[key]
-        x_tc = self.fault_solution.sol(tc)
-        post = solve_ivp(
-            lambda t, x: swing_rhs(self.system, x, self.Y_post, self.system.Pm0),
-            (tc, self.cfg.t_total),
-            x_tc,
-            dense_output=True,
-            rtol=1e-9,
-            atol=1e-11,
-            max_step=self.ht,
-        )
-        if not post.success:
-            raise RuntimeError(post.message)
-        n_gen = self.system.n_gen
-        delta = np.empty((len(self.t_eval), n_gen), dtype=float)
-        pre = self.t_eval < self.cfg.t_fault
-        fault = (self.t_eval >= self.cfg.t_fault) & (self.t_eval < tc)
-        cleared = self.t_eval >= tc
-        delta[pre] = self.system.delta0
-        if np.any(fault):
-            delta[fault] = self.fault_solution.sol(self.t_eval[fault])[:n_gen].T
-        if np.any(cleared):
-            delta[cleared] = post.sol(self.t_eval[cleared])[:n_gen].T
-        value = float(np.max(np.max(delta, axis=1) - np.min(delta, axis=1)) - np.pi)
-        self.cache[key] = value
-        return value
-
-
-class _HighResolutionModelSmoothMargin:
-    def __init__(self, model, cfg, alpha, ht, beta, eps):
-        self.model = model
-        self.alpha = float(alpha)
-        self.t_eval = np.linspace(0.0, cfg.t_total, int(round(cfg.t_total / ht)) + 1)
-        self.beta = float(beta)
-        self.eps = float(eps)
-        self.cache = {}
-
-    def smooth(self, t_clear):
-        tc = float(t_clear)
-        key = round(tc, 12)
-        if key in self.cache:
-            return self.cache[key]
-        X = np.column_stack([
-            self.t_eval,
-            np.full(len(self.t_eval), self.alpha),
-            np.full(len(self.t_eval), tc),
-        ])
-        delta, _ = self.model.predict(X)
-        value = float(_smooth_margin_batch(delta[None], self.beta, self.eps)[0])
-        self.cache[key] = value
-        return value
 
 
 def _load_or_compute_hard_reference(
@@ -697,20 +484,19 @@ def _load_or_compute_hard_reference(
     start = time.perf_counter()
     for index, alpha in enumerate(alpha_eval, 1):
         alpha_index = int(round(float(alpha) * 100.0))
-        evaluator = _HighResolutionODEHardMargin(
-            system, cfg, float(alpha), ht_ref, tc_grid[-1]
+        ref = reference_cct(
+            system, cfg, float(alpha), tc_grid, coarse_ode_hard[alpha_index],
+            h_t=ht_ref, root_xtol=root_xtol,
         )
-        root, status, lo, hi = _refine_first_crossing(
-            evaluator.hard, tc_grid, coarse_ode_hard[alpha_index], root_xtol
-        )
+        root = ref["hard_cct_s"]
         rows.append({
             "reference_version": EVALUATION_VERSION,
             "alpha": float(alpha),
             "ht_ref_s": float(ht_ref),
             "ode_hard_cct_s": root,
-            "hard_status": status,
-            "hard_bracket_lo_s": lo,
-            "hard_bracket_hi_s": hi,
+            "hard_status": ref["hard_status"],
+            "hard_bracket_lo_s": ref["hard_bracket_lo_s"],
+            "hard_bracket_hi_s": ref["hard_bracket_hi_s"],
         })
         pd.DataFrame(rows).to_csv(path, index=False)
         print(
@@ -791,12 +577,12 @@ def _evaluate_highres_cct(
             start = time.perf_counter()
             for index, alpha in enumerate(alpha_eval, 1):
                 alpha_index = int(np.where(np.isclose(alpha_grid, alpha))[0][0])
-                evaluator = _HighResolutionModelSmoothMargin(
-                    model, cfg, float(alpha), ht_ref, beta, eps
+                learned = learned_cct(
+                    model, cfg, float(alpha), tc_grid, coarse_map[alpha_index],
+                    h_t=ht_ref, root_xtol=root_xtol, beta=beta, epsilon=eps,
                 )
-                root, status, lo, hi = _refine_first_crossing(
-                    evaluator.smooth, tc_grid, coarse_map[alpha_index], root_xtol
-                )
+                root, status = learned["cct_s"], learned["status"]
+                lo, hi = learned["bracket_lo_s"], learned["bracket_hi_s"]
                 ref = ref_lookup.loc[round(float(alpha), 12)]
                 ode_hard = float(ref["ode_hard_cct_s"])
                 both_finite = np.isfinite(root) and np.isfinite(ode_hard)
@@ -982,8 +768,8 @@ def evaluate_ablations(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    alpha_grid = np.linspace(0.0, 1.0, 101)
-    tc_grid = np.linspace(0.50, 1.50, 101)
+    alpha_grid = DENSE_ALPHA_GRID
+    tc_grid = DENSE_T_CLEAR_GRID
     pairs, t_eval, ode_delta, ode_omega, ode_margin, dense_reference_path = (
         _load_or_compute_dense_reference(
             project_dir, output_dir, system, cfg, alpha_grid, tc_grid,
@@ -1006,7 +792,7 @@ def evaluate_ablations(
     dense_df = pd.DataFrame(dense_rows).sort_values(["variant", "seed"])
     dense_df.to_csv(output_dir / "case30_restore_ablation_dense_by_seed.csv", index=False)
 
-    heldout_alpha = alpha_grid[~_membership(alpha_grid, train_alpha)]
+    heldout_alpha = heldout_severities(alpha_grid, train_alpha)
     if len(heldout_alpha) != 50:
         raise RuntimeError(f"Expected 50 unseen severity rows, got {len(heldout_alpha)}")
     coarse_hard = (

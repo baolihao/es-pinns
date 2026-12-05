@@ -2,15 +2,19 @@
 
 Hard max-angle and smooth (log-sum-exp) rotor-angle margins, CCT extraction
 on grids and by root refinement, autograd margin sensitivities, and
-high-resolution margin evaluators for reduced-ODE and learned boundaries.
+high-resolution margin evaluators for reduced-ODE and learned boundaries,
+and :func:`clearing_boundary`, the differentiable CCT boundary of a trained
+model with its slope.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Callable, Optional, Protocol
 
 import numpy as np
+import pandas as pd
 import torch
 from scipy.integrate import solve_ivp
 from scipy.optimize import brentq
@@ -609,6 +613,7 @@ class HighResolutionODEMargin:
     angle_threshold: float = np.pi
     rtol: float = 1.0e-9
     atol: float = 1.0e-11
+    n_post_solves: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         self.alpha = float(self.alpha)
@@ -665,6 +670,7 @@ class HighResolutionODEMargin:
         )
         if not post_solution.success:
             raise RuntimeError(post_solution.message)
+        self.n_post_solves += 1
 
         n_gen = self.system.n_gen
         delta = np.empty((len(self.t_eval), n_gen), dtype=float)
@@ -708,6 +714,7 @@ class HighResolutionModelMargin:
     beta: float = 50.0
     epsilon: float = 1.0e-6
     angle_threshold: float = np.pi
+    n_predictions: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         self.alpha = float(self.alpha)
@@ -726,6 +733,7 @@ class HighResolutionModelMargin:
             np.full(len(self.t_eval), t_clear, dtype=float),
         ])
         delta, _ = self.model.predict(query)
+        self.n_predictions += 1
         _, value = hard_and_smooth_margin(
             delta,
             beta=self.beta,
@@ -806,3 +814,142 @@ def refine_first_crossing(
         maxiter=int(maxiter),
     )
     return float(root), "finite", lower, upper
+
+
+def direct_first_crossing(margin_fn, tc_grid, *, xtol=1e-8, rtol=1e-12):
+    """Scan in increasing tc before Brent refinement; do not assume monotonicity.
+
+    As in the paper, branch resolution is limited by the clearing-time scan.
+    Every scanned margin is evaluated directly at the final temporal resolution.
+    """
+    grid = np.asarray(tc_grid, float)
+    if len(grid) < 2 or not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0):
+        raise ValueError("tc_grid must be finite and strictly increasing.")
+    previous = float(margin_fn(float(grid[0])))
+    if not np.isfinite(previous):
+        raise ValueError("Non-finite margin at the left endpoint.")
+    if previous >= 0:
+        return dict(cct_s=np.nan, status="left_censored", bracket_lo_s=np.nan, bracket_hi_s=np.nan)
+    for lo, hi in zip(grid[:-1], grid[1:]):
+        value = float(margin_fn(float(hi)))
+        if not np.isfinite(value):
+            raise ValueError("Non-finite margin while locating the first crossing.")
+        if previous < 0 <= value:
+            root = brentq(margin_fn, float(lo), float(hi), xtol=xtol, rtol=rtol)
+            return dict(cct_s=float(root), status="finite", bracket_lo_s=float(lo), bracket_hi_s=float(hi))
+        previous = value
+    return dict(cct_s=np.inf, status="right_censored", bracket_lo_s=np.nan, bracket_hi_s=np.nan)
+
+
+@contextmanager
+def full_model_graph(model):
+    """Evaluate ``model`` in eval mode with every Taylor coefficient on the graph.
+
+    Training detaches the Taylor coefficients for speed; derivatives of the
+    learned boundary must flow through them.
+    """
+    was_training = model.training
+    old = getattr(model, "_detach_taylor_coeffs", None)
+    model.eval()
+    if old is not None:
+        model._detach_taylor_coeffs = False
+    try:
+        yield
+    finally:
+        if old is not None:
+            model._detach_taylor_coeffs = old
+        model.train(was_training)
+
+
+def _default_scan_grid(cfg) -> np.ndarray:
+    """Training clearing-time range with every midpoint added (10 ms for case30)."""
+    t_clears = np.asarray(cfg.t_clears, dtype=float)
+    return np.linspace(float(t_clears.min()), float(t_clears.max()), 2 * len(t_clears) - 1)
+
+
+def clearing_boundary(
+    model,
+    cfg,
+    alpha,
+    t_clear_grid=None,
+    *,
+    h_t: float = 1.0e-3,
+    beta: float = 50.0,
+    epsilon: float = 1.0e-6,
+    root_xtol: float = 1.0e-5,
+    min_slope: float = 1.0e-6,
+    event_grid_tol: float = 1.0e-6,
+) -> pd.DataFrame:
+    """Critical clearing time of a trained model and its slope along the boundary.
+
+    For each severity the learned smooth margin ``M(alpha, t_clear)`` is
+    scanned over ``t_clear_grid`` (default: the training clearing-time range
+    at half its spacing) with 1 ms trajectory sampling, and its first
+    stable-to-unstable crossing is refined by Brent's method. At that simple
+    root the implicit function theorem gives the boundary slope
+
+        dCCT/dalpha = - (dM/dalpha) / (dM/dt_clear),
+
+    with both derivatives taken by autograd through the event-structured
+    model, including the clearing state.
+
+    Returns one row per severity with ``alpha``, ``cct_s``, ``dcct_dalpha``
+    and ``status``:
+
+    ``ok``
+        finite root and a well-defined slope;
+    ``left_censored``
+        already unstable at the earliest clearing time (``cct_s`` is NaN);
+    ``right_censored``
+        still stable at the latest clearing time (``cct_s`` is +inf);
+    ``ill_conditioned``
+        ``dM/dt_clear`` is below ``min_slope`` or the margin at the root is
+        not small, so the root is not simple and no slope is reported;
+    ``on_time_grid``
+        the root coincides with a trajectory sample, where the sampled
+        margin is not differentiable in ``t_clear``; no slope is reported.
+
+    The raw margin and its two partial derivatives at the root are included.
+    """
+    if not cfg.uses_t_clear_sweep:
+        raise ValueError("clearing_boundary requires a model trained over clearing times.")
+    alphas = np.atleast_1d(np.asarray(alpha, dtype=float))
+    grid = _default_scan_grid(cfg) if t_clear_grid is None else np.asarray(t_clear_grid, float)
+
+    rows = []
+    with full_model_graph(model):
+        for value in alphas:
+            margin = HighResolutionModelMargin(
+                model=model, cfg=cfg, alpha=float(value), h_t=h_t, beta=beta, epsilon=epsilon,
+            )
+            root = direct_first_crossing(margin.smooth, grid, xtol=root_xtol)
+            row = {
+                "alpha": float(value),
+                "cct_s": root["cct_s"],
+                "dcct_dalpha": np.nan,
+                "status": root["status"],
+                "margin_at_root": np.nan,
+                "dmargin_dalpha": np.nan,
+                "dmargin_dtclear": np.nan,
+            }
+            if np.isfinite(root["cct_s"]):
+                m, dm_da, dm_dtc, distance = learned_smooth_margin_derivatives(
+                    model, cfg, float(value), root["cct_s"], h_t=h_t, beta=beta, epsilon=epsilon,
+                )
+                residual = abs(m / dm_dtc) if dm_dtc else np.inf
+                if distance <= event_grid_tol:
+                    status = "on_time_grid"
+                elif (not np.isfinite([m, dm_da, dm_dtc]).all() or dm_dtc < min_slope
+                      or residual > 2.0 * root_xtol):
+                    status = "ill_conditioned"
+                else:
+                    status = "ok"
+                row.update(
+                    status=status,
+                    dcct_dalpha=-dm_da / dm_dtc if status == "ok" else np.nan,
+                    margin_at_root=m,
+                    dmargin_dalpha=dm_da,
+                    dmargin_dtclear=dm_dtc,
+                )
+            rows.append(row)
+    return pd.DataFrame(rows)

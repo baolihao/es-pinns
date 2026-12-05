@@ -41,6 +41,8 @@ es_pinns/            the library
   training.py        training loops with off-grid validation
   stability.py       smooth margins, CCT root refinement, sensitivities
   metrics.py         trajectory, CCT and stability-map metrics
+  runs.py            run directories and load_run
+  experiments/       protocols of the paper tables (benchmark.py defines Table 1)
 configs/             one YAML file per experimental setup
 systems/             IEEE 9-, 14- and 30-bus cases
 notebooks/           training, tables and figures
@@ -75,16 +77,24 @@ set in the first cell or through `ES_PINNS_*` environment variables.
 After training seed 0 of `case30_restore` with `01_train_es_pinn`:
 
 ```python
-from es_pinns import compute_smooth_margin_sensitivity
-from es_pinns.config import load_config
-from es_pinns.runs import load_run_model, run_dir
+from es_pinns import load_run
 
-config = load_config("case30_restore")
-model, system, cfg, _ = load_run_model(
-    run_dir("runs", "case30_restore", "es_pinn", 0), "es_pinn", config
-)
-alpha, cct, margin, dM_dalpha, dM_dtc, tc = compute_smooth_margin_sensitivity(model, cfg)
+run = load_run("runs/case30_restore/es_pinn/seed0")
+trajectory = run.trajectory(alpha=0.67, t_clear=0.87)   # rotor angles and speeds
+boundary = run.clearing_boundary(alpha=[0.25, 0.50, 0.75])
+print(boundary[["alpha", "cct_s", "dcct_dalpha", "status"]])
 ```
+
+`clearing_boundary` finds the first root of the learned smooth stability
+margin $M(\alpha, t_c)$ for each severity and returns the critical clearing
+time together with the boundary slope
+$\mathrm{d}\,\mathrm{CCT}/\mathrm{d}\alpha = -\partial_\alpha M / \partial_{t_c} M$,
+with both derivatives taken by autograd through the model. `status` explains
+any row without a slope: no crossing in the clearing-time range
+(`left_censored`, `right_censored`), a vanishing $\partial_{t_c} M$
+(`ill_conditioned`), or a root that falls on a trajectory sample
+(`on_time_grid`). `run.model`, `run.system` and `run.cfg` give access to the
+lower-level functions in `es_pinns.stability`.
 
 ## Citation
 

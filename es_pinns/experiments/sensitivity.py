@@ -9,18 +9,18 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 from scipy.integrate import solve_ivp
-from scipy.optimize import brentq
 
 from es_pinns.faults import build_fault_dynamics, build_post_fault_y_red
 from es_pinns.stability import (
     HighResolutionModelMargin,
+    direct_first_crossing,
     fixed_time_grid,
+    full_model_graph,
     hard_and_smooth_margin,
     learned_smooth_margin_derivatives,
 )
@@ -102,46 +102,6 @@ class IndependentODEMargin:
             self.cache[key] = hard_and_smooth_margin(
                 delta, beta=s.beta, epsilon=s.epsilon, angle_threshold=s.angle_threshold)
         return self.cache[key]
-
-
-def direct_first_crossing(margin_fn, tc_grid, *, xtol=1e-8, rtol=1e-12):
-    """Scan in increasing tc before Brent refinement; do not assume monotonicity.
-
-    As in the paper, branch resolution is limited by the clearing-time scan.
-    Every scanned margin is evaluated directly at the final temporal resolution.
-    """
-    grid = np.asarray(tc_grid, float)
-    if len(grid) < 2 or not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0):
-        raise ValueError("tc_grid must be finite and strictly increasing.")
-    previous = float(margin_fn(float(grid[0])))
-    if not np.isfinite(previous):
-        raise ValueError("Non-finite margin at the left endpoint.")
-    if previous >= 0:
-        return dict(cct_s=np.nan, status="left_censored", bracket_lo_s=np.nan, bracket_hi_s=np.nan)
-    for lo, hi in zip(grid[:-1], grid[1:]):
-        value = float(margin_fn(float(hi)))
-        if not np.isfinite(value):
-            raise ValueError("Non-finite margin while locating the first crossing.")
-        if previous < 0 <= value:
-            root = brentq(margin_fn, float(lo), float(hi), xtol=xtol, rtol=rtol)
-            return dict(cct_s=float(root), status="finite", bracket_lo_s=float(lo), bracket_hi_s=float(hi))
-        previous = value
-    return dict(cct_s=np.inf, status="right_censored", bracket_lo_s=np.nan, bracket_hi_s=np.nan)
-
-
-@contextmanager
-def full_model_graph(model):
-    was_training = model.training
-    old = getattr(model, "_detach_taylor_coeffs", None)
-    model.eval()
-    if old is not None:
-        model._detach_taylor_coeffs = False
-    try:
-        yield
-    finally:
-        if old is not None:
-            model._detach_taylor_coeffs = old
-        model.train(was_training)
 
 
 def write_manifest(path, settings, **extra):

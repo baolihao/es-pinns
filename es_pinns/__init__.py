@@ -23,8 +23,10 @@ from es_pinns.simulation import (
     run_ode_case,
     run_pinn_case,
 )
+from es_pinns.runs import Run, load_run
 from es_pinns.stability import (
     MaxAngleDiffCriterion,
+    clearing_boundary,
     compute_smooth_margin_map,
     compute_smooth_margin_sensitivity,
     compute_stability_map,
