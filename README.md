@@ -140,4 +140,4 @@ Trained models go to `runs/`, tables and figures to `results/`.
 
 ## License
 
-MIT
+This code is released under the [MIT License](LICENSE).
