@@ -1,0 +1,297 @@
+"""Run directories, shared caches and small I/O helpers.
+
+Every trained model lives in ``runs/<setup>/<method>/seed<k>/``.  Training
+arrays generated once per setup are cached in ``runs/<setup>/_data/`` and
+linked into each run directory, and deterministic ODE boundary references
+are cached in ``runs/<setup>/_reference/``.
+"""
+
+from __future__ import annotations
+
+import csv
+import fcntl
+import json
+import os
+import pickle
+import random
+from contextlib import contextmanager
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from es_pinns.data.ode import ODEDataGenerator
+from es_pinns.faults import FaultConfig, build_post_fault_y_red
+
+
+def set_seed(seed: int) -> None:
+    """Seed Python, NumPy and PyTorch (CPU and CUDA)."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def run_dir(runs_root: str | Path, setup: str, method: str, seed: int) -> Path:
+    return Path(runs_root) / setup / method / f"seed{int(seed)}"
+
+
+def data_dir(runs_root: str | Path, setup: str) -> Path:
+    return Path(runs_root) / setup / "_data"
+
+
+def reference_dir(runs_root: str | Path, setup: str) -> Path:
+    return Path(runs_root) / setup / "_reference"
+
+
+@contextmanager
+def file_lock(path: str | Path):
+    """Exclusive inter-process lock, used when several jobs share a cache."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def guard_run_dir(path: str | Path, *, allow_existing: bool, training: bool) -> None:
+    """Refuse to overwrite a finished run unless explicitly recovering it."""
+    path = Path(path)
+    protected = []
+    if path.exists():
+        protected.extend(path.glob("*model*.pt"))
+        protected.extend((path / "report").glob("*.npz"))
+        protected.extend((path / "report").glob("metrics_summary.csv"))
+    if protected and not allow_existing:
+        raise FileExistsError(
+            f"Refusing to overwrite {path}. Use a new seed, or set "
+            "allow_existing=True with training disabled to rebuild the report."
+        )
+    if protected and allow_existing and training:
+        raise RuntimeError("Rebuilding an existing run requires training to be disabled.")
+
+
+def training_data_paths(directory: str | Path, cfg: FaultConfig) -> tuple[Path, Path, Path]:
+    directory = Path(directory)
+    return (
+        directory / f"X_train_{cfg.tag}.npy",
+        directory / f"Y_train_{cfg.tag}.npy",
+        directory / f"pinn_params_{cfg.tag}.pkl",
+    )
+
+
+def load_training_data(system, cfg: FaultConfig, directory: str | Path, *, regenerate: bool = False):
+    """Load the reduced-ODE training set for ``cfg``, generating it once if needed.
+
+    Returns ``(X_train, Y_train, params)``.
+    """
+    directory = Path(directory)
+    x_path, y_path, params_path = training_data_paths(directory, cfg)
+    generator = ODEDataGenerator(system, cfg)
+    with file_lock(directory / ".generation.lock"):
+        if regenerate or not (x_path.exists() and y_path.exists() and params_path.exists()):
+            print(f"[DATA] generating -> {directory}")
+            X_train, Y_train, _ = generator.generate()
+            generator.save(X_train, Y_train, directory)
+        else:
+            X_train = np.load(x_path)
+            Y_train = np.load(y_path)
+    with open(params_path, "rb") as handle:
+        params = pickle.load(handle)
+    if cfg.clearing_strategy != "restore" and "Y_red_post" not in params:
+        params["Y_red_post"] = generator._build_Y_red_post()
+    return X_train, Y_train, params
+
+
+def link_training_data(run_path: str | Path, directory: str | Path, cfg: FaultConfig) -> None:
+    """Symlink the shared training arrays into a run directory."""
+    run_path = Path(run_path)
+    for shared in training_data_paths(directory, cfg):
+        link = run_path / shared.name
+        if link.is_symlink() and not link.exists():
+            link.unlink()
+        if not link.exists():
+            link.symlink_to(shared.resolve())
+
+
+def write_csv(path: str | Path, rows: list[dict], fieldnames: list[str] | None = None) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if fieldnames is None:
+        fieldnames = sorted({key for row in rows for key in row})
+    with open(path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    print(f"[CSV] saved -> {path}")
+
+
+def write_json(path: str | Path, payload: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, default=_json_default) + "\n")
+    print(f"[JSON] saved -> {path}")
+
+
+def _json_default(value):
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, Path):
+        return str(value)
+    return str(value)
+
+
+def save_trajectory(traj, path: str | Path) -> None:
+    """Save one :class:`TrajectoryResult` as a compressed ``.npz`` file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        path,
+        t=np.asarray(traj.t),
+        delta=np.asarray(traj.delta),
+        omega=np.asarray(traj.omega),
+        alpha=float(traj.alpha),
+        t_clear=float(traj.t_clear),
+        source=str(traj.source),
+    )
+
+
+def runtime_environment() -> dict:
+    """Threads, devices and library versions of the current process."""
+    return dict(
+        cpu_affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+        pytorch=str(torch.__version__),
+        intraop_threads=torch.get_num_threads(),
+        interop_threads=torch.get_num_interop_threads(),
+        slurm_cpus=os.environ.get("SLURM_CPUS_ON_NODE"),
+        cuda_build=torch.version.cuda,
+        gpu=torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Loading trained runs
+# ---------------------------------------------------------------------------
+
+CHECKPOINTS = {
+    "es_pinn": "pinn_model",
+    "vanilla_pinn": "vanilla_model",
+    "xpinn": "xpinn_model",
+    "pi_deeponet": "deeponet_model",
+}
+
+
+def checkpoint_stem(method: str) -> str:
+    """Checkpoint file stem of a method (ablations use the ES-PINN stem)."""
+    return CHECKPOINTS.get(method, "pinn_model")
+
+
+def seed_runs(runs_root: str | Path, setup: str, method: str, seeds=None) -> dict[int, Path]:
+    """Map seed -> run directory for every trained run of ``setup/method``."""
+    root = Path(runs_root) / setup / method
+    stem = checkpoint_stem(method)
+    found = {}
+    for path in sorted(root.glob("seed*")):
+        seed = int(path.name[4:])
+        if seeds is not None and seed not in seeds:
+            continue
+        if (path / f"{stem}.pt").exists() or (path / f"{stem}_best.pt").exists():
+            found[seed] = path
+    if seeds is not None and set(found) != set(seeds):
+        missing = sorted(set(seeds) - set(found))
+        raise FileNotFoundError(f"No trained {setup}/{method} run for seeds {missing} under {root}")
+    return found
+
+
+def checkpoint_paths(run_path: str | Path, method: str) -> tuple[Path, Path]:
+    """``(evaluated, full)`` checkpoints: the best-validation one if present."""
+    run_path = Path(run_path)
+    stem = checkpoint_stem(method)
+    best, full = run_path / f"{stem}_best.pt", run_path / f"{stem}.pt"
+    target = best if best.exists() else full
+    if not target.exists():
+        raise FileNotFoundError(f"No {stem} checkpoint in {run_path}")
+    return target, (full if full.exists() else target)
+
+
+def load_run_arrays(run_path: str | Path, full_checkpoint: str | Path):
+    """Training arrays of a run, from the linked ``.npy`` files or the checkpoint."""
+    run_path = Path(run_path)
+    xs, ys = sorted(run_path.glob("X_train_*.npy")), sorted(run_path.glob("Y_train_*.npy"))
+    if xs and ys:
+        return np.load(xs[0]), np.load(ys[0])
+    payload = torch.load(full_checkpoint, map_location="cpu", weights_only=False)
+    if payload.get("X_np") is None or payload.get("Y_np") is None:
+        raise FileNotFoundError(f"Training arrays are missing for {run_path}")
+    return np.asarray(payload["X_np"]), np.asarray(payload["Y_np"])
+
+
+def load_run_model(run_path: str | Path, method: str, config: dict):
+    """Rebuild a trained model for evaluation.
+
+    Returns ``(model, system, cfg, checkpoint)``.  The architecture and
+    structural options are read from the checkpoint, the fault scenario from
+    the setup configuration.
+    """
+    from es_pinns.config import fault_config, system_path
+    from es_pinns.models import ESPINN, PIDeepONet, VanillaPINN, XPINN
+    from es_pinns.system import PowerSystem
+
+    run_path = Path(run_path)
+    target, full = checkpoint_paths(run_path, method)
+    X, Y = load_run_arrays(run_path, full)
+    cfg = fault_config(config)
+    trained_alpha = np.unique(np.round(X[:, 1], 12))
+    if len(trained_alpha) != cfg.n_alpha:
+        raise ValueError(f"{run_path} was trained on {len(trained_alpha)} severities, "
+                         f"the configuration has {cfg.n_alpha}.")
+    with open(sorted(run_path.glob("pinn_params_*.pkl"))[0], "rb") as handle:
+        params = pickle.load(handle)
+    system = PowerSystem(system_path(config))
+    if cfg.clearing_strategy != "restore" and "Y_red_post" not in params:
+        params["Y_red_post"] = build_post_fault_y_red(system, cfg)
+    ck = torch.load(target, map_location="cpu", weights_only=False)
+    common = dict(
+        X_train=X, Y_train=Y, params=params,
+        delta0_const=system.delta0, omega0_const=system.omega0,
+        batch_size=min(1024, len(X)), n_colloc_d1=1, n_colloc_d2=1, n_colloc_d3=1,
+        boundary_loss_weight=float(ck.get("boundary_loss_weight", 0.0)),
+    )
+    if method == "vanilla_pinn":
+        model = VanillaPINN(layers=ck["_arch_d1"], **common)
+    elif method == "pi_deeponet":
+        model = PIDeepONet(
+            branch_hidden=ck["branch_hidden"], trunk_hidden=ck["trunk_hidden"],
+            latent_dim=int(ck["latent_dim"]),
+            initial_loss_weight=float(ck.get("initial_loss_weight", 5.0)), **common,
+        )
+    elif method == "xpinn":
+        model = XPINN(layers=ck["_arch_d2"], layers_d2=ck["_arch_d2"], layers_d3=ck["_arch_d3"],
+                      siren_w0=float(ck.get("siren_w0", 5.0)), **common)
+    else:
+        model = ESPINN(
+            layers=ck["_arch_d2"], layers_d2=ck["_arch_d2"], layers_d3=ck["_arch_d3"],
+            siren_w0=float(ck.get("siren_w0", 5.0)),
+            taylor_gate_scale=float(ck.get("taylor_gate_scale", 0.10)),
+            taylor_gate_power=int(ck.get("taylor_gate_power", 2)),
+            detach_taylor_coeffs=bool(ck.get("detach_taylor_coeffs", True)),
+            use_taylor_terms=bool(ck.get("use_taylor_terms", True)),
+            use_physics_residual=bool(ck.get("use_physics_residual", True)),
+            soft_clearing_interface=bool(ck.get("soft_clearing_interface", False)),
+            interface_loss_weight=float(ck.get("interface_loss_weight", 0.0)),
+            w_dd=float(ck.get("w_dd", 1.0)), w_do=float(ck.get("w_do", 1.0)),
+            w_pd=float(ck.get("w_pd", 0.01)), w_po=float(ck.get("w_po", 100.0)),
+            **common,
+        )
+    model.load(str(target), restore_data=False)
+    model.eval()
+    return model, system, cfg, target

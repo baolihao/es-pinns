@@ -1,0 +1,41 @@
+# IEEE 14-bus: midpoint line fault on line index 6, faulted line removed.
+system: case14_ieee
+fault:
+  fault_type: 4
+  fault_loc: 6
+  mech_fault_gen: 0
+  clearing_strategy: remove_line
+  removed_line: null
+  line_fault_lambda: 0.50
+  alpha: [0.0, 1.0, 101]
+  t_fault: 0.20
+  t_clear: 1.00
+  t_total: 2.00
+  dt: 0.01
+  t_clear_sweep: [0.50, 1.50, 101]
+model:
+  d12: [128, 5]
+  d3: [384, 8]
+  siren_w0: 5.0
+training:
+  recipe: staged
+  collocation_curriculum: {start: 0.75, final: [1.0, 2.0, 1.5]}
+  batch_size: 20480
+  stage4_batch_size: 36864
+  n_colloc: [2048, 16384, 49152]
+  iterations: [500, 3500, 5000, 51000]
+  learning_rates: [1.0e-3, 1.0e-3, 7.0e-4, 7.0e-5]
+  validate_every: 5000
+  loss_calibration: true
+  lbfgs: true
+  validation: [[0.10, 0.50], [0.50, 1.00], [0.90, 1.50]]
+evaluation:
+  alpha_grid: [0.0, 1.0, 101]
+  t_clear_grid: [0.50, 1.50, 101]
+  threshold_deg: 180.0
+  smooth_beta: 50.0
+  smooth_abs_eps: 1.0e-6
+  probes: [[0.10, 0.50], [0.50, 1.00], [0.90, 1.50]]
+  dae_probes: true
+  dae_cct: false
+  cct_head: true

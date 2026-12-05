@@ -1,0 +1,46 @@
+# Low-data multi-fault experiment on the IEEE 30-bus system (supplement).
+# Two fault families are learned either by separate ES-PINNs or by one
+# hard-routed mixture-of-experts ES-PINN, on nested scenario subsets.
+system: case30_ieee
+fault:                    # shared by both families
+  mech_fault_gen: 0
+  alpha: [0.0, 1.0, 51]
+  t_fault: 0.20
+  t_clear: 0.90
+  t_total: 2.00
+  dt: 0.01
+  line_fault_lambda: 0.50
+families:
+  2:
+    label: load-bus fault, remove line (3,5)
+    fault_loc: 3
+    clearing_strategy: remove_line
+    removed_line: [3, 5]
+    t_clear_sweep: [0.65, 1.65, 51]
+  4:
+    label: line fault (2,3), remove faulted line
+    fault_loc: 5
+    clearing_strategy: remove_line
+    removed_line: null
+    t_clear_sweep: [0.50, 1.30, 81]
+fractions: [1.0, 0.5, 0.2, 0.1]   # fraction of training scenarios kept
+separate:                 # one ES-PINN per fault family
+  d12: [64, 5]
+  d3: [128, 7]
+  siren_w0: 2.0
+  expected_parameters: 120296
+moe:                      # one shared trunk, one expert group per family
+  trunk: [64, 4]
+  experts: [64, 5]
+  domain_embedding: 8
+  siren_w0: 2.0
+  expected_parameters: 118376
+training:
+  iterations: [200, 1200, 2000, 40000]
+  learning_rates: [1.0e-3, 1.0e-3, 7.0e-4, 7.0e-5]
+  validate_every: 5000
+  batch_size: 16384
+  stage4_batch_size: 32768
+  n_colloc: [2048, 8192, 16384]
+  calibration_batches: 25
+  calibration_batch_size: 16384

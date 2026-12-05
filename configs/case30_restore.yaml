@@ -1,0 +1,87 @@
+# IEEE 30-bus: midpoint fault on line index 5, line restored on clearing.
+# This is the main benchmark: ES-PINN, the three neural-surrogate baselines
+# and the component ablations share data, budgets and seeds 0-4.
+system: case30_ieee
+fault:
+  fault_type: 4
+  fault_loc: 5
+  mech_fault_gen: 0
+  clearing_strategy: restore
+  removed_line: null
+  line_fault_lambda: 0.50
+  alpha: [0.0, 1.0, 51]
+  t_fault: 0.20
+  t_clear: 0.90
+  t_total: 2.00
+  dt: 0.01
+  t_clear_sweep: [0.50, 1.50, 51]
+model:
+  d12: [64, 5]
+  d3: [128, 7]
+  siren_w0: 5.0
+training:
+  recipe: joint
+  collocation_curriculum: null
+  batch_size: 8192
+  stage4_batch_size: 16384
+  n_colloc: [512, 8192, 18432]
+  iterations: [500, 3500, 5000, 51000]
+  learning_rates: [1.0e-3, 1.0e-3, 7.0e-4, 7.0e-5]
+  validate_every: 5000
+  loss_calibration: true
+  lbfgs: true
+  seeds: [0, 1, 2, 3, 4]
+  validation: [[0.17, 0.63], [0.17, 1.03], [0.17, 1.43],
+               [0.67, 0.63], [0.67, 0.87], [0.67, 1.23],
+               [0.93, 0.57], [0.93, 0.73], [0.93, 1.03]]
+evaluation:
+  alpha_grid: [0.0, 1.0, 51]
+  t_clear_grid: [0.50, 1.50, 51]
+  threshold_deg: 180.0
+  smooth_beta: 50.0
+  smooth_abs_eps: 1.0e-6
+  probes: [[0.17, 0.63], [0.67, 0.87], [0.93, 0.73]]
+  dae_probes: false
+  dae_cct: false
+  cct_head: false
+baselines:
+  vanilla_pinn:          # one monolithic network over all phases
+    width: 138
+    depth: 8
+    initial_loss_weight: 5.0
+    initial_samples: 512
+  xpinn:                 # ES-PINN networks with soft event-interface penalties
+    interface_loss_weight: 5.0
+    interface_samples: 512
+  pi_deeponet:           # branch (alpha, t_clear) and trunk (t) networks
+    width: 129
+    depth: 4
+    latent_dim: 129
+    initial_loss_weight: 5.0
+    initial_samples: 512
+ablations:
+  state_only_hard_chain:   # exact event state, learned right derivative
+    use_taylor_terms: false
+    use_physics_residual: true
+    taylor_gate_power: 1
+    soft_clearing_interface: false
+    interface_loss_weight: 0.0
+    w_pd: 0.01
+    w_po: 100.0
+  soft_chain:              # clearing interface enforced by a penalty
+    use_taylor_terms: true
+    use_physics_residual: true
+    taylor_gate_power: 2
+    soft_clearing_interface: true
+    interface_loss_weight: 5.0
+    w_pd: 0.01
+    w_po: 100.0
+  no_residual:             # trajectory supervision only
+    use_taylor_terms: true
+    use_physics_residual: false
+    taylor_gate_power: 2
+    soft_clearing_interface: false
+    interface_loss_weight: 0.0
+    w_pd: 0.0
+    w_po: 0.0
+    loss_calibration: false

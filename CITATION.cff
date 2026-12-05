@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper below."
+title: "ES-PINNs: event-structured physics-informed neural networks"
+license: MIT
+repository-code: "https://github.com/baolihao/es-pinns"
+authors:
+  - family-names: Hao
+    given-names: Baoli
+  - family-names: Hu
+    given-names: Chenxi
+  - family-names: Zhong
+    given-names: Ming
+  - family-names: Wang
+    given-names: Ren
+preferred-citation:
+  type: conference-paper
+  title: "Event-Structured Physics-Informed Neural Networks for Differentiable Critical Clearing Boundaries"
+  authors:
+    - family-names: Hao
+      given-names: Baoli
+    - family-names: Hu
+      given-names: Chenxi
+    - family-names: Zhong
+      given-names: Ming
+    - family-names: Wang
+      given-names: Ren
+  collection-title: "Proceedings of the AAAI Conference on Artificial Intelligence"
+  year: 2027
+  identifiers:
+    - type: other
+      value: "arXiv:2607.27681"
