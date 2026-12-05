@@ -14,8 +14,7 @@ Baoli Hao · Chenxi Hu · Ming Zhong · Ren Wang
 <img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg" alt="Python 3.10+">
 <img src="https://img.shields.io/badge/PyTorch-2.0%2B-ee4c2c.svg" alt="PyTorch 2.0+">
 
-<!-- Add when available: [Paper](AAAI proceedings URL) · [Supplement](assets/supplement.pdf) · -->
-[arXiv](https://arxiv.org/abs/2607.27681) · [Citation](#citation)
+<!-- When available: [Paper](AAAI proceedings URL) · [Supplement](assets/supplement.pdf) -->
 
 <br>
 
@@ -38,17 +37,6 @@ severities and clearing times. A smooth stability margin computed from its
 trajectories makes the CCT boundary differentiable, which gives accurate
 boundary extraction, local sensitivity analysis and, optionally, direct CCT
 prediction through a distilled readout.
-
-## How it works
-
-```mermaid
-flowchart LR
-    P["(α, t<sub>c</sub>)"] --> D1["pre-fault<br/>equilibrium"]
-    D1 --> D2["fault-on<br/>network"]
-    D2 -- "x(t<sub>c</sub>), passed exactly" --> D3["post-clearing<br/>network"]
-    D3 --> M["smooth margin<br/>M(α, t<sub>c</sub>)"]
-    M --> C["CCT(α) and<br/>dCCT/dα"]
-```
 
 ## Installation
 
