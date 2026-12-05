@@ -1,4 +1,4 @@
-# Event-Structured-PINNs
+# Event-Structured PINNs
 
 Event-structured physics-informed neural networks for differentiable critical
 clearing boundaries in power-system transient stability.
