@@ -9,13 +9,28 @@ This repository is the reference implementation of
 > Critical Clearing Boundaries.** Baoli Hao, Chenxi Hu, Ming Zhong, Ren Wang.
 > AAAI 2027. [arXiv:2607.27681](https://arxiv.org/abs/2607.27681)
 
-ES-PINN represents the pre-fault, fault-on and post-clearing swing dynamics
-with an architecture that enforces the event structure exactly: the pre-fault
-state is the equilibrium, the fault-on phase starts from a hard initial
-condition with a Taylor-gated correction, and the post-clearing phase is
-chained onto the clearing state. One model covers the two-dimensional scenario
-space of fault severity α and clearing time t_c, and a smooth stability margin
-makes the critical clearing time (CCT) boundary differentiable.
+Transient-stability assessment asks whether a power system can recover after a
+disturbance. Its key quantity is the critical clearing time (CCT), the maximum
+time available to clear a fault before synchronism is lost. Estimating it
+normally requires repeated simulation over many fault severities and clearing
+times.
+
+ES-PINN is a physics-informed neural network whose structure follows the
+pre-fault, fault-on and post-clearing phases of the swing dynamics, with the
+state passed exactly across each event. A single model covers all fault
+severities and clearing times. A smooth stability margin computed from its
+trajectories makes the CCT boundary differentiable, which gives accurate
+boundary extraction, local sensitivity analysis and, optionally, direct CCT
+prediction through a distilled readout.
+
+On the held-out IEEE 30-bus restore-clearing benchmark, ES-PINN achieves a
+critical clearing time MAE of 0.32 ± 0.07 ms across five training seeds,
+compared with 1.49 ± 0.34 ms for the strongest baseline.
+
+![Learned stability boundaries on the IEEE 9-, 14- and 30-bus systems](assets/fig3_stability_cct.png)
+
+*Fig. 3 of the paper: learned stability margins, CCT curves and boundary
+sensitivities on the IEEE 9-, 14- and 30-bus systems.*
 
 ## Installation
 
@@ -27,7 +42,7 @@ cd es-pinns
 pip install -e ".[notebooks]"
 ```
 
-PyTorch is installed from PyPI; install a CUDA build first if you want GPU
+PyTorch is installed from PyPI. Install a CUDA build first if you want GPU
 training (see https://pytorch.org).
 
 ## Repository layout
@@ -74,7 +89,7 @@ environment variables `ES_PINNS_SETUP`, `ES_PINNS_METHOD`, `ES_PINNS_VARIANT`,
 | `10_fig3_sensitivity` | sensitivity insets of Fig. 3 |
 | `11_runtime` | runtime table |
 | `12_dae_timestep` | supplement DAE time-step convergence table |
-| `13_make_figures` | Fig. 3, Fig. 4, the CCT-head figure and supplement figures |
+| `13_make_figures` | Fig. 2, Fig. 3, Fig. 4 and the supplement figures |
 
 `08` reuses the dense ODE reference cached by `05`, and `13` reads the inset
 data written by `10`. Every evaluation notebook resumes from its caches, so an
@@ -84,6 +99,9 @@ Smooth-margin settings (β = 50, ε = 1e-6, 1 ms trajectory sampling, 0.01 ms
 root tolerance) and all training budgets are recorded in `configs/`.
 
 ## Using the library
+
+Loading a trained model (here seed 0 of `case30_restore`, trained with
+`01_train_es_pinn`) and computing its CCT boundary and sensitivities:
 
 ```python
 from es_pinns import PowerSystem, compute_smooth_margin_sensitivity
