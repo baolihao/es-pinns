@@ -14,10 +14,17 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from es_pinns.models._shared import (
+    EventStructureMixin,
+    electrical_power,
+    interpolation_weights,
+    kron_reduce,
+    snap_to_grid,
+)
 from es_pinns.models.networks import DNN
 
 
-class ESPINN(nn.Module):
+class ESPINN(EventStructureMixin, nn.Module):
     """
     Event-structured PINN for power-system transient stability.
 
@@ -503,22 +510,7 @@ class ESPINN(nn.Module):
     # ==========================================================================
 
     def _build_Y_red_np(self, Y_bus_np):
-        n_b = Y_bus_np.shape[0]
-        n_g = len(self.gen_buses)
-        Y_aug = np.zeros((n_b + n_g, n_b + n_g), dtype=complex)
-        Y_aug[:n_b, :n_b] = Y_bus_np.copy()
-        for i, gb in enumerate(self.gen_buses):
-            y = 1.0 / (1j * self._Xdp[i])
-            j = n_b + i
-            Y_aug[gb, gb] += y
-            Y_aug[j, j] += y
-            Y_aug[gb, j] -= y
-            Y_aug[j, gb] -= y
-        Y11 = Y_aug[:n_b, :n_b]
-        Y12 = Y_aug[:n_b, n_b:]
-        Y21 = Y_aug[n_b:, :n_b]
-        Y22 = Y_aug[n_b:, n_b:]
-        return Y22 - Y21 @ np.linalg.solve(Y11, Y12)
+        return kron_reduce(Y_bus_np, self.gen_buses, self._Xdp)
 
     @staticmethod
     def _build_Y_bus_line_fault_np(Y_base, from_bus, to_bus,
@@ -783,11 +775,7 @@ class ESPINN(nn.Module):
         return self.alpha_unique[b].astype(np.float32), b
 
     def _snap_tclear_np(self, tc):
-        tu = self.tclear_unique
-        ri = np.clip(np.searchsorted(tu, tc), 0, len(tu) - 1)
-        li = np.clip(ri - 1, 0, len(tu) - 1)
-        b = np.where(np.abs(tc - tu[li]) < np.abs(tc - tu[ri]), li, ri)
-        return tu[b].astype(np.float32), b
+        return snap_to_grid(tc, self.tclear_unique)
 
     def _snap_alpha_torch(self, a):
         """
@@ -824,42 +812,10 @@ class ESPINN(nn.Module):
     # ==========================================================================
 
     def _alpha_weights(self, a):
-        a = a.reshape(-1)
-        ua = self.alpha_unique
-        if len(ua) < 2:
-            z = torch.zeros(a.shape[0], dtype=torch.int64, device=self.device)
-            wz = torch.zeros(a.shape[0], dtype=torch.float32, device=self.device)
-            return z, z, wz
-
-        ua_t = torch.tensor(ua, dtype=torch.float32, device=self.device)
-        a_clamped = a.clamp(float(ua[0]), float(ua[-1]))
-        hi = torch.searchsorted(ua_t.contiguous(), a_clamped.contiguous())
-        hi = hi.clamp(1, len(ua) - 1)
-        lo = hi - 1
-
-        a_lo = ua_t[lo]
-        a_hi = ua_t[hi]
-        w_hi = (a_clamped - a_lo) / (a_hi - a_lo).clamp(min=1e-12)
-        return lo, hi, w_hi
+        return interpolation_weights(a.reshape(-1), self.alpha_unique, self.device)
 
     def _tclear_weights(self, tc):
-        tc = tc.reshape(-1)
-        tu = self.tclear_unique
-        if tu is None or len(tu) < 2:
-            z = torch.zeros(tc.shape[0], dtype=torch.int64, device=self.device)
-            wz = torch.zeros(tc.shape[0], dtype=torch.float32, device=self.device)
-            return z, z, wz
-
-        tu_t = torch.tensor(tu, dtype=torch.float32, device=self.device)
-        tc_clamped = tc.clamp(float(tu[0]), float(tu[-1]))
-        hi = torch.searchsorted(tu_t.contiguous(), tc_clamped.contiguous())
-        hi = hi.clamp(1, len(tu) - 1)
-        lo = hi - 1
-
-        tc_lo = tu_t[lo]
-        tc_hi = tu_t[hi]
-        w_hi = (tc_clamped - tc_lo) / (tc_hi - tc_lo).clamp(min=1e-12)
-        return lo, hi, w_hi
+        return interpolation_weights(tc.reshape(-1), self.tclear_unique, self.device)
 
     def _table_Y(self, tbl_idx):
         return self.Ymag_table[tbl_idx], self.Yphi_table[tbl_idx]
@@ -1033,12 +989,6 @@ class ESPINN(nn.Module):
         """Exact pre-fault equilibrium, independent of alpha and t_clear."""
         B = X.shape[0]
         return self.delta0.expand(B, -1), self.omega0.expand(B, -1)
-
-    def _taylor_gate(self, te):
-        """Fixed-scale local Taylor gate; independent of phase duration."""
-        power = max(self._taylor_gate_power, 1)
-        z = torch.clamp(te, min=0.0) / self._taylor_gate_scale
-        return 1.0 - torch.exp(-(z ** power))
 
     def _local_taylor_envelope(self, te):
         return 1.0 - self._taylor_gate(te)
@@ -1289,10 +1239,7 @@ class ESPINN(nn.Module):
     # ==========================================================================
 
     def _electrical_power_static(self, delta, Ymag, Yphi):
-        dd = delta.unsqueeze(2) - delta.unsqueeze(1)
-        Vi = self.V.view(1, -1, 1)
-        Vj = self.V.view(1, 1, -1)
-        return torch.sum(Vi * Vj * Ymag * torch.cos(dd - Yphi), dim=2)
+        return electrical_power(delta, Ymag, Yphi, self.V)
 
     def _compute_Pm_fault(self, alpha_col, B):
         Pm = self.Pm0.expand(B, -1).clone()
@@ -1360,31 +1307,6 @@ class ESPINN(nn.Module):
                 retain_graph=True, create_graph=True)[0][:, 0:1]
             gs.append(g)
         return torch.cat(gs, dim=1)
-
-    def _batch_grad(self, outputs, X):
-        if not outputs.requires_grad:
-            return torch.zeros_like(outputs)
-        if self._use_batched_vjp:
-            B, K = outputs.shape
-            eye = torch.eye(K, dtype=outputs.dtype, device=outputs.device)
-            grad_outputs = eye[:, None, :].expand(-1, B, -1).contiguous()
-            try:
-                grads = torch.autograd.grad(
-                    outputs, X,
-                    grad_outputs=grad_outputs,
-                    retain_graph=True,
-                    create_graph=True,
-                    is_grads_batched=True,
-                )[0]
-                return grads[:, :, 0].transpose(0, 1).contiguous()
-            except (RuntimeError, TypeError) as exc:
-                warnings.warn(
-                    "Batched VJP failed in _batch_grad; falling back to the "
-                    f"per-output autograd loop. Original error: {exc}",
-                    RuntimeWarning,
-                )
-                self._use_batched_vjp = False
-        return self._batch_grad_loop(outputs, X)
 
     def _swing_residuals_split(self, fwd, X):
         """
@@ -1487,56 +1409,6 @@ class ESPINN(nn.Module):
     # ==========================================================================
     # Collocation sampler
     # ==========================================================================
-
-    def _set_colloc_mg_progress(self, frac):
-        self._colloc_mg_frac = float(np.clip(frac, 0.0, 1.0))
-
-    def _effective_n_colloc(self, domain):
-        base = [self.n_colloc_d1, self.n_colloc_d2, self.n_colloc_d3][domain - 1]
-        if not self._colloc_mg_enabled:
-            return int(base)
-        final = self._colloc_mg_final[domain - 1]
-        scale = self._colloc_mg_start + self._colloc_mg_frac * (
-            final - self._colloc_mg_start)
-        return max(1, int(round(float(base) * scale)))
-
-    def _local_bandwidth(self, span):
-        bw = self._colloc_local_bandwidth
-        if bw <= 0.0:
-            return torch.clamp(0.15 * span, min=1e-6)
-        return torch.minimum(
-            torch.full_like(span, bw),
-            torch.clamp(0.15 * span, min=1e-6),
-        )
-
-    def _as_sample_vector(self, value, n):
-        if torch.is_tensor(value):
-            return value
-        return torch.full((n,), float(value), dtype=torch.float32, device=self.device)
-
-    def _mix_local_time_samples(self, t_uniform, lo, hi, centers):
-        ratio = self._colloc_local_ratio
-        if ratio <= 0.0 or t_uniform.numel() == 0:
-            return t_uniform
-
-        n = t_uniform.numel()
-        lo_v = self._as_sample_vector(lo, n)
-        hi_v = self._as_sample_vector(hi, n)
-        span = torch.clamp(hi_v - lo_v, min=1e-6)
-        bw = self._local_bandwidth(span)
-
-        if len(centers) == 1:
-            center = self._as_sample_vector(centers[0], n)
-        else:
-            center_a = self._as_sample_vector(centers[0], n)
-            center_b = self._as_sample_vector(centers[1], n)
-            choose_b = torch.rand(n, device=self.device) < 0.5
-            center = torch.where(choose_b, center_b, center_a)
-
-        t_local = center + torch.randn(n, device=self.device) * bw
-        t_local = torch.minimum(torch.maximum(t_local, lo_v), hi_v)
-        use_local = torch.rand(n, device=self.device) < ratio
-        return torch.where(use_local, t_local, t_uniform)
 
     def _sample_colloc_domain(self, n, domain):
         ar = torch.rand(n, device=self.device) * (self.a_max - self.a_min) + self.a_min
@@ -1705,17 +1577,6 @@ class ESPINN(nn.Module):
     # ==========================================================================
     # Gradient-norm dry-run weight calibration
     # ==========================================================================
-
-    def _loss_grad_norm(self, loss, params, retain_graph=True):
-        grads = torch.autograd.grad(
-            loss, params,
-            retain_graph=retain_graph,
-            allow_unused=True)
-        total = torch.tensor(0.0, dtype=torch.float32, device=self.device)
-        for g in grads:
-            if g is not None:
-                total = total + torch.sum(g.detach() ** 2)
-        return torch.sqrt(total).detach()
 
     def calibrate_loss_weights(self, n_epochs=200, verbose=True):
         """
