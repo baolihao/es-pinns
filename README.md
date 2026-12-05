@@ -11,8 +11,8 @@ Baoli Hao · Chenxi Hu · Ming Zhong · Ren Wang
 <a href="https://arxiv.org/abs/2607.27681"><img src="https://img.shields.io/badge/arXiv-2607.27681-b31b1b.svg" alt="arXiv"></a>
 <img src="https://img.shields.io/badge/AAAI-2027-1f6feb.svg" alt="AAAI 2027">
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
-<img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg" alt="Python 3.10+">
-<img src="https://img.shields.io/badge/PyTorch-2.0%2B-ee4c2c.svg" alt="PyTorch 2.0+">
+<a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg" alt="Python 3.10+"></a>
+<a href="https://pytorch.org/get-started/locally/"><img src="https://img.shields.io/badge/PyTorch-2.0%2B-ee4c2c.svg" alt="PyTorch 2.0+"></a>
 
 <!-- When available: [Paper](AAAI proceedings URL) · [Supplement](assets/supplement.pdf) -->
 
