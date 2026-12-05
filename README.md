@@ -6,11 +6,19 @@ Code for
 > Critical Clearing Boundaries.** Baoli Hao, Chenxi Hu, Ming Zhong, Ren Wang.
 > AAAI 2027. [arXiv:2607.27681](https://arxiv.org/abs/2607.27681)
 
-ES-PINN learns power-system transient trajectories over fault severity and
-clearing time with exact state chaining across the pre-fault, fault-on and
-post-clearing phases. A smooth stability margin turns the critical clearing
-time (CCT) boundary into a differentiable function. On the held-out IEEE 30-bus
-restore-clearing benchmark, the CCT MAE is 0.32 ± 0.07 ms over five seeds.
+Transient-stability assessment asks whether a power system can recover after a
+disturbance. Its key quantity is the critical clearing time (CCT), the maximum
+time available to clear a fault before synchronism is lost. Estimating it
+normally requires repeated simulation over many fault severities and clearing
+times.
+
+ES-PINN is a physics-informed neural network whose structure follows the
+pre-fault, fault-on and post-clearing phases of the swing dynamics, with the
+state passed exactly across each event. A single model covers all fault
+severities and clearing times. A smooth stability margin computed from its
+trajectories makes the CCT boundary differentiable, which gives accurate
+boundary extraction, local sensitivity analysis and, optionally, direct CCT
+prediction through a distilled readout.
 
 ## Installation
 
@@ -25,10 +33,17 @@ Requires Python 3.10+ and PyTorch 2.0+.
 ## Layout
 
 ```
-es_pinns/     library (models, training, stability margins, metrics)
-configs/      one YAML file per experimental setup
-systems/      IEEE 9-, 14- and 30-bus cases
-notebooks/    training, tables and figures
+es_pinns/            the library
+  system.py          case loading, Y-bus, Kron reduction, equilibrium
+  faults.py          fault scenarios and clearing operators
+  data/              reduced-ODE training data and the full-network DAE solver
+  models/            ES-PINN, its mixture-of-experts variant and the baselines
+  training.py        training loops with off-grid validation
+  stability.py       smooth margins, CCT root refinement, sensitivities
+  metrics.py         trajectory, CCT and stability-map metrics
+configs/             one YAML file per experimental setup
+systems/             IEEE 9-, 14- and 30-bus cases
+notebooks/           training, tables and figures
 tests/
 ```
 
