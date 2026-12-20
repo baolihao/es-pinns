@@ -275,3 +275,227 @@ def sensitivity_metrics(pred, ref, valid):
                 sensitivity_nrmse=float(np.linalg.norm(error)/np.linalg.norm(r)) if len(r) and np.linalg.norm(r)>0 else np.nan,
                 sensitivity_corr=corr,
                 sign_agreement=float(np.mean(np.sign(p)==np.sign(r))) if len(r) else np.nan)
+
+
+# ---------------------------------------------------------------------------
+# Fig. 3 insets: the three cross-system ES-PINNs
+# ---------------------------------------------------------------------------
+
+FIG3_CASES = {
+    "case9_ieee": {"label": "IEEE 9-bus", "setup": "case9"},
+    "case14_ieee": {"label": "IEEE 14-bus", "setup": "case14"},
+    "case30_ieee": {"label": "IEEE 30-bus", "setup": "case30"},
+}
+
+
+def select_alphas(cfg, arrays, h_max, *, max_points=51, only_finite=True):
+    """Severities of a run report that admit a centred difference of step ``h_max``.
+
+    With ``only_finite`` the severities whose report CCT is censored are
+    skipped, since they cannot give a finite difference. At most
+    ``max_points`` evenly spaced severities are kept.
+    """
+    alpha = np.asarray(arrays["alpha_grid"], dtype=float)
+    keep = (alpha - h_max >= cfg.alpha_low - 1e-12) & (alpha + h_max <= cfg.alpha_high + 1e-12)
+    if only_finite:
+        tc = np.asarray(arrays["tc_grid"], dtype=float)
+        for key in ("cct_ode_smooth", "cct_ode"):
+            if key in arrays:
+                cct = np.asarray(arrays[key], dtype=float)
+                # censored rows may be stored as inf/nan or clipped to the scan ends
+                keep &= np.isfinite(cct) & (cct > tc.min() + 1e-9) & (cct < tc.max() - 1e-9)
+                break
+    selected = alpha[keep]
+    if max_points is not None and len(selected) > max_points:
+        idx = np.unique(np.rint(np.linspace(0, len(selected) - 1, max_points)).astype(int))
+        selected = selected[idx]
+    return selected
+
+
+def evaluate_boundary_sensitivity(
+    runs_root,
+    output_dir,
+    cache_dir,
+    *,
+    settings: ReferenceSettings,
+    tight_settings: ReferenceSettings,
+    h_values=(0.01, 0.005, 0.0025),
+    tc_grid=None,
+    fd_abs_tol: float = 0.002,
+    fd_rel_tol: float = 0.02,
+    max_root_jump_s: float = 0.10,
+    min_abs_model_margin_slope: float = 1e-6,
+    event_grid_tol: float = 1e-6,
+    model_root_xtol: float = 1e-5,
+    max_alpha_points: int | None = 51,
+    only_finite_report_alphas: bool = True,
+    seeds=(0,),
+    force_model: bool = False,
+    cases: dict | None = None,
+) -> dict:
+    """Learned implicit CCT sensitivity against independent reduced-ODE differences.
+
+    For each case (default: the three Fig. 3 configurations) and seed, the
+    implicit slope ``-dM/dalpha / dM/dt_clear`` at the root-refined learned
+    boundary is compared with centred differences of independently
+    integrated ODE smooth CCTs (:func:`validate_ode_sensitivity`). ODE roots
+    are cached in ``cache_dir`` and model results in ``output_dir``, so an
+    interrupted run resumes.
+
+    Returns a dict of DataFrames: ``runs``, ``reference``, ``per_alpha``,
+    ``summary`` (per run), ``by_system`` and ``inset`` (the Fig. 3 inset
+    data). All of them are also written to ``output_dir``.
+    """
+    import gc
+
+    import pandas as pd
+    import torch
+
+    from es_pinns.config import fault_config, load_config, system_path
+    from es_pinns.runs import load_run_model, runtime_environment, seed_runs
+    from es_pinns.system import PowerSystem
+
+    cases = FIG3_CASES if cases is None else cases
+    runs_root, output_dir, cache_dir = Path(runs_root), Path(output_dir), Path(cache_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tc_grid = np.linspace(0.50, 1.50, 101) if tc_grid is None else np.asarray(tc_grid, float)
+    configs = {key: load_config(spec["setup"]) for key, spec in cases.items()}
+
+    def seed_of(path):
+        return int(Path(path).name[4:])
+
+    resolved_runs = {
+        case: list(seed_runs(runs_root, spec["setup"], "es_pinn", list(seeds)).values())
+        for case, spec in cases.items()
+    }
+    runs = pd.DataFrame([
+        {"case": case, "system": cases[case]["label"], "seed": seed_of(p), "run_dir": str(p)}
+        for case, paths in resolved_runs.items() for p in paths
+    ])
+
+    context = {}
+    for case_key, config in configs.items():
+        cfg, system = fault_config(config), PowerSystem(system_path(config))
+        report = resolved_runs[case_key][0] / "report" / "report_arrays.npz"
+        with np.load(report, allow_pickle=True) as data:
+            arrays = {key: np.asarray(data[key]) for key in data.files}
+        alphas = select_alphas(cfg, arrays, max(h_values), max_points=max_alpha_points,
+                               only_finite=only_finite_report_alphas)
+        context[case_key] = dict(cfg=cfg, system=system, alphas=alphas)
+        print(f"{case_key}: {len(alphas)} severities in [{alphas.min():.3f}, {alphas.max():.3f}]; "
+              f"runs={[p.name for p in resolved_runs[case_key]]}")
+
+    write_manifest(
+        output_dir / "manifest.json", settings,
+        tight_settings=tight_settings.__dict__, h_values=h_values,
+        tc_grid=tc_grid.tolist(), abs_tol_s_per_alpha=fd_abs_tol,
+        rel_tol=fd_rel_tol, max_neighbor_root_jump_s=max_root_jump_s,
+        min_abs_model_margin_slope=min_abs_model_margin_slope,
+        event_grid_tol_s=event_grid_tol, model_root_xtol_s=model_root_xtol,
+        runs={k: [str(p) for p in v] for k, v in resolved_runs.items()},
+        alphas={k: v["alphas"].tolist() for k, v in context.items()},
+        derivative_target="sampled-smooth ODE CCT; hard CCT is a separate diagnostic",
+        runtime_environment=runtime_environment(),
+    )
+
+    # 1. Independent reduced-ODE references (the expensive, cached step).
+    reference = {}
+    for case_key, ctx in context.items():
+        start = time.perf_counter()
+        rows, diagnostics = validate_ode_sensitivity(
+            ctx["system"], ctx["cfg"], ctx["alphas"], tc_grid, cache_dir,
+            h_values=h_values, settings=settings, tight_settings=tight_settings,
+            abs_tol=fd_abs_tol, rel_tol=fd_rel_tol, max_root_jump_s=max_root_jump_s,
+            progress=lambda msg, c=case_key: print(f"[{c}] {msg}"),
+        )
+        ref = pd.DataFrame(rows).assign(case=case_key, system=cases[case_key]["label"])
+        ref.to_csv(output_dir / f"{case_key}_ode_sensitivity_reference.csv", index=False)
+        pd.DataFrame(diagnostics).to_csv(
+            output_dir / f"{case_key}_ode_sensitivity_direct_roots.csv", index=False)
+        reference[case_key] = ref
+        print(f"[{case_key}] done in {time.perf_counter() - start:.1f}s")
+
+    # 2. Learned implicit sensitivity at each run's own refined root.
+    def alpha_key(values):
+        return np.round(np.asarray(values, dtype=float), 10)
+
+    per_alpha, summaries = [], []
+    for case_key, paths in resolved_runs.items():
+        label = cases[case_key]["label"]
+        smooth = reference[case_key].query("margin_kind == 'smooth'").copy()
+        smooth["alpha_key"] = alpha_key(smooth["alpha"])
+        for run_dir in paths:
+            seed = seed_of(run_dir)
+            out_path = output_dir / f"{case_key}__{run_dir.name}__model.csv"
+            if out_path.exists() and not force_model:
+                frame = pd.read_csv(out_path)
+                print(f"[MODEL RESUME] {case_key} {run_dir.name}")
+            else:
+                model, _, cfg, checkpoint = load_run_model(run_dir, "es_pinn", configs[case_key])
+                frame = pd.DataFrame(compare_model_sensitivity(
+                    model, cfg, smooth["alpha"].to_numpy(), tc_grid, settings,
+                    root_xtol=model_root_xtol, min_abs_slope=min_abs_model_margin_slope,
+                    event_grid_tol=event_grid_tol,
+                    progress=lambda msg, c=case_key, s=seed: print(f"[{c} seed {s}] {msg}"),
+                ))
+                frame["checkpoint"] = str(checkpoint)
+                frame.to_csv(out_path, index=False)
+                del model
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            frame["alpha_key"] = alpha_key(frame["alpha"])
+            merged = frame.drop(columns=["alpha"]).merge(
+                smooth[["alpha", "alpha_key", "reference_s_per_alpha", "valid_reference",
+                        "exclusion_reason"]],
+                on="alpha_key", suffixes=("_model", "_reference"), validate="one_to_one",
+            )
+            if "dmargin_dtclear" not in merged:
+                merged["dmargin_dtclear"] = np.nan
+            merged["case"] = case_key
+            merged["system"] = label
+            merged["run_name"] = run_dir.name
+            merged["seed"] = seed
+            merged["valid_comparison"] = (merged["valid_model"].astype(bool)
+                                          & merged["valid_reference"].astype(bool))
+            per_alpha.append(merged)
+
+            valid = merged["valid_comparison"]
+            denom = np.abs(merged.loc[valid, "dmargin_dtclear"].to_numpy(dtype=float))
+            summaries.append(dict(
+                case=case_key, system=label, run_name=run_dir.name, seed=seed,
+                **sensitivity_metrics(merged["implicit_s_per_alpha"],
+                                      merged["reference_s_per_alpha"], valid),
+                n_reference_valid=int(merged["valid_reference"].sum()),
+                n_model_valid=int(merged["valid_model"].sum()),
+                dmargin_dtclear_min=float(denom.min()) if denom.size else np.nan,
+                dmargin_dtclear_median=float(np.median(denom)) if denom.size else np.nan,
+            ))
+
+    per_alpha_df = pd.concat(per_alpha, ignore_index=True)
+    per_alpha_df.to_csv(output_dir / "sensitivity_per_alpha.csv", index=False)
+    summary_df = pd.DataFrame(summaries)
+    summary_df.to_csv(output_dir / "sensitivity_summary_by_run.csv", index=False)
+
+    # 3. Per-system summary and the Fig. 3 inset data.
+    by_system = summary_df.groupby("system", sort=False).agg(
+        n_runs=("seed", "count"),
+        corr_mean=("sensitivity_corr", "mean"), corr_std=("sensitivity_corr", "std"),
+        rel_l2_mean=("sensitivity_nrmse", "mean"), rel_l2_std=("sensitivity_nrmse", "std"),
+        sign_agreement_min=("sign_agreement", "min"),
+        n_valid_min=("n_valid", "min"),
+        denom_min=("dmargin_dtclear_min", "min"),
+        denom_median=("dmargin_dtclear_median", "median"),
+    )
+    by_system.to_csv(output_dir / "sensitivity_summary_by_system.csv")
+
+    inset = per_alpha_df.loc[:, [
+        "case", "system", "run_name", "seed", "alpha",
+        "reference_s_per_alpha", "implicit_s_per_alpha", "valid_comparison",
+    ]].rename(columns={"reference_s_per_alpha": "ode_s_per_alpha",
+                       "implicit_s_per_alpha": "model_s_per_alpha"})
+    inset.to_csv(output_dir / "inset_data.csv", index=False)
+    print("Saved inset data ->", output_dir / "inset_data.csv")
+
+    return dict(runs=runs, reference=pd.concat(reference.values()), per_alpha=per_alpha_df,
+                summary=summary_df, by_system=by_system, inset=inset)

@@ -103,7 +103,7 @@ es_pinns/            the library
   stability.py       smooth margins, CCT root refinement, sensitivities
   metrics.py         trajectory, CCT and stability-map metrics
   runs.py            run directories and load_run
-  experiments/       protocols of the paper tables (benchmark.py defines Table 1)
+  experiments/       computations behind the paper tables and figures
 configs/             one YAML file per experimental setup
 systems/             IEEE 9-, 14- and 30-bus cases
 examples/            short notebooks that need no trained model
