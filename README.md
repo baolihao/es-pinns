@@ -51,13 +51,16 @@ Requires Python 3.10+ and PyTorch 2.0+.
 
 ## Examples
 
-Two short notebooks run without a trained model:
+Three short notebooks run without a trained model:
 
 - [`critical_clearing_time`](examples/critical_clearing_time.ipynb) shows how
   a 10 ms change in clearing time decides between recovery and loss of
   synchronism, and traces the CCT boundary by simulation.
 - [`event_structure`](examples/event_structure.ipynb) checks on an untrained
   ES-PINN that the event conditions hold before any training.
+- [`bilinear_baseline`](examples/bilinear_baseline.ipynb) builds the
+  training-free interpolation baseline of Table 1 and extracts its CCT
+  boundary.
 
 ## Usage
 

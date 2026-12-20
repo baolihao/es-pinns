@@ -37,7 +37,7 @@ from es_pinns.experiments.benchmark import (
 )
 from es_pinns.faults import FaultConfig
 from es_pinns.models.espinn import ESPINN
-from es_pinns.runs import seed_runs
+from es_pinns.runs import file_digest, identity_digest, seed_runs
 from es_pinns.system import PowerSystem
 
 REVISION = "causal-d2-exact-d1-fixed-gate-v1"
@@ -374,22 +374,24 @@ def _evaluate_dense_run(
     eps: float,
     case_batch: int,
     force: bool,
+    reference_id: str,
 ) -> tuple[dict, np.ndarray]:
     seed = _folder_seed(run_dir)
     target, _ = _checkpoint_paths(run_dir)
     cache_dir = output_dir / "model_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"{variant}_seed{seed}_dense101.npz"
-    checkpoint_mtime_ns = int(target.stat().st_mtime_ns)
+    # The cache holds for this checkpoint and dense ODE reference only.
+    cache_identity = identity_digest(checkpoint=file_digest(target), reference=reference_id)
 
     if cache_path.exists() and not force:
         with np.load(cache_path, allow_pickle=False) as data:
             valid = (
-                {"evaluation_version", "checkpoint_mtime_ns", "beta",
+                {"evaluation_version", "cache_identity", "beta",
                  "smooth_abs_eps", "summary_json", "model_margin"}.issubset(data.files)
                 and
                 str(data["evaluation_version"].item()) == EVALUATION_VERSION
-                and int(data["checkpoint_mtime_ns"].item()) == checkpoint_mtime_ns
+                and str(data["cache_identity"].item()) == cache_identity
                 and np.isclose(float(data["beta"].item()), beta)
                 and np.isclose(float(data["smooth_abs_eps"].item()), eps)
                 and data["model_margin"].shape == (101, 101)
@@ -431,7 +433,7 @@ def _evaluate_dense_run(
     np.savez_compressed(
         cache_path,
         evaluation_version=np.asarray(EVALUATION_VERSION),
-        checkpoint_mtime_ns=np.asarray(checkpoint_mtime_ns, dtype=np.int64),
+        cache_identity=np.asarray(cache_identity),
         beta=np.asarray(beta),
         smooth_abs_eps=np.asarray(eps),
         summary_json=np.asarray(json.dumps(row)),
@@ -529,7 +531,7 @@ def _evaluate_highres_cct(
             existing = pd.DataFrame()
         required_resume = {
             "evaluation_version", "variant", "seed", "alpha", "ht_ref_s",
-            "beta", "smooth_abs_eps", "root_xtol_s", "checkpoint_mtime_ns",
+            "beta", "smooth_abs_eps", "root_xtol_s", "checkpoint_id",
         }
         if required_resume.issubset(existing.columns):
             existing = existing[
@@ -553,11 +555,11 @@ def _evaluate_highres_cct(
         for run_dir in resolved_runs[variant]:
             seed = _folder_seed(run_dir)
             target, _ = _checkpoint_paths(run_dir)
-            checkpoint_mtime_ns = int(target.stat().st_mtime_ns)
+            checkpoint_id = file_digest(target)
             prior = existing[
                 existing["variant"].eq(variant)
                 & existing["seed"].eq(seed)
-                & existing["checkpoint_mtime_ns"].eq(checkpoint_mtime_ns)
+                & existing["checkpoint_id"].astype(str).eq(checkpoint_id)
             ] if not existing.empty else pd.DataFrame()
             if (
                 not force
@@ -597,7 +599,7 @@ def _evaluate_highres_cct(
                     "beta": float(beta),
                     "smooth_abs_eps": float(eps),
                     "root_xtol_s": float(root_xtol),
-                    "checkpoint_mtime_ns": checkpoint_mtime_ns,
+                    "checkpoint_id": checkpoint_id,
                     "model_smooth_cct_s": root,
                     "ode_hard_cct_s": ode_hard,
                     "cct_abs_error_ms": (
@@ -621,7 +623,8 @@ def _evaluate_highres_cct(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    result = pd.DataFrame(rows)
+    # Learned roots depend on the checkpoint only; errors always use the current reference.
+    result = _attach_reference(pd.DataFrame(rows), reference_df)
     # Report only the selected runs and severities; rows of other seeds stay in the file.
     selected = {(variant, _folder_seed(run_dir)) for variant in VARIANT_ORDER
                 for run_dir in resolved_runs[variant]}
@@ -629,6 +632,24 @@ def _evaluate_highres_cct(
     keep &= np.isin(np.round(result["alpha"].to_numpy(float), 12), np.round(alpha_eval, 12))
     result.sort_values(["variant", "seed", "alpha"]).to_csv(path, index=False)
     return result[keep].sort_values(["variant", "seed", "alpha"]).reset_index(drop=True)
+
+
+def _attach_reference(result: pd.DataFrame, reference_df: pd.DataFrame) -> pd.DataFrame:
+    """CCT errors of the learned roots against the reference passed in."""
+    if result.empty:
+        return result
+    lookup = dict(zip(np.round(reference_df["alpha"].to_numpy(float), 12),
+                      reference_df["ode_hard_cct_s"].to_numpy(float)))
+    root = result["model_smooth_cct_s"].to_numpy(float)
+    ode_hard = np.array([lookup.get(a, np.nan)
+                         for a in np.round(result["alpha"].to_numpy(float), 12)])
+    both_finite = np.isfinite(root) & np.isfinite(ode_hard)
+    both_right = np.isposinf(root) & np.isposinf(ode_hard)
+    result = result.copy()
+    result["ode_hard_cct_s"] = ode_hard
+    result["cct_abs_error_ms"] = np.where(both_finite, 1000.0 * np.abs(root - ode_hard), np.nan)
+    result["valid_boundary"] = both_finite | both_right
+    return result
 
 
 def _format_mean_std(
@@ -782,6 +803,7 @@ def evaluate_ablations(
         )
     )
 
+    dense_reference_id = file_digest(dense_reference_path)
     dense_rows = []
     model_maps: dict[tuple[str, int], np.ndarray] = {}
     for variant in VARIANT_ORDER:
@@ -790,7 +812,7 @@ def evaluate_ablations(
                 project_dir, output_dir, variant, run_dir, pairs, t_eval,
                 ode_delta, ode_omega, ode_margin, train_alpha, train_tc,
                 float(beta), float(smooth_abs_eps), int(model_case_batch),
-                bool(force_dense),
+                bool(force_dense), dense_reference_id,
             )
             dense_rows.append(row)
             model_maps[(variant, _folder_seed(run_dir))] = model_map

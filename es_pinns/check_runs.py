@@ -56,31 +56,67 @@ def training_status(runs_root: Path) -> list[dict]:
     return groups
 
 
-# notebook -> (paper item, output file that the notebook writes last)
+# notebook -> (paper item, files under results/ that the notebook writes)
 EVALUATION_OUTPUTS = {
-    "evaluation/benchmark": ("Table 1 RMSE, supplement tables",
-                             "tables/benchmark/case30_restore_table_manifest.json"),
-    "evaluation/highres_cct": ("Table 1 CCT MAE",
-                               "tables/highres_cct/case30_restore_highres_physical_cct_paper.tex"),
-    "evaluation/ablation": ("Table 1 ablation rows", "tables/ablation"),
-    "evaluation/runtime": ("Table 2", "tables/runtime/runtime_table_case30.tex"),
-    "evaluation/low_data": ("Table 3", "tables/low_data/moe_low_data_multiseed_table.tex"),
-    "evaluation/boundary_sensitivity": ("Fig. 3 insets, sensitivity error",
-                                        "tables/case30_restore_sensitivity/sensitivity_summary_by_system.csv"),
-    "evaluation/beta_sensitivity": ("Supplement beta figure",
-                                    "figures/fig_beta_sensitivity_three_systems.pdf"),
-    "evaluation/dae_timestep": ("Supplement DAE table",
-                                "tables/dae_timestep/tab_dae_timestep_convergence.tex"),
-    "figures/make_figures": ("Fig. 2-4", "figures/fig_main_stability_cct.pdf"),
+    "evaluation/benchmark": ("Table 1 RMSE, supplement tables", [
+        "tables/benchmark/case30_restore_compact_main_table.tex",
+        "tables/benchmark/case30_restore_main_offgrid_trajectory_metrics.tex",
+        "tables/benchmark/case30_restore_matched_appendix_table.tex",
+        "tables/benchmark/case30_restore_extrapolation_appendix_table.tex",
+        "tables/benchmark/case30_restore_table_manifest.json",
+    ]),
+    "evaluation/highres_cct": ("Table 1 CCT MAE", [
+        "tables/highres_cct/case30_restore_highres_ode_reference.csv",
+        "tables/highres_cct/case30_restore_highres_cct_seed_summary.csv",
+        "tables/highres_cct/case30_restore_highres_cct_summary.csv",
+        "tables/highres_cct/case30_restore_highres_time_convergence_summary.csv",
+        "tables/highres_cct/case30_restore_highres_physical_cct_paper.tex",
+    ]),
+    "evaluation/ablation": ("Table 1 ablation rows", [
+        "tables/ablation/case30_restore_ablation_dense_by_seed.csv",
+        "tables/ablation/case30_restore_ablation_by_seed.csv",
+        "tables/ablation/case30_restore_ablation_summary.csv",
+        "tables/ablation/case30_restore_ablation_paper.tex",
+    ]),
+    "evaluation/runtime": ("Table 2 (CPU and CUDA passes)", [
+        "tables/runtime/runtime_environment_cpu.json",
+        "tables/runtime/runtime_environment_cuda.json",
+        "tables/runtime/runtime_table_case30.tex",
+    ]),
+    "evaluation/low_data": ("Table 3", [
+        "tables/low_data/moe_low_data_multiseed_table.tex",
+        "tables/low_data/moe_low_data_matched_appendix_table.tex",
+        "tables/low_data/moe_low_data_extrapolation_appendix_table.tex",
+    ]),
+    "evaluation/boundary_sensitivity": ("Fig. 3 insets, sensitivity error", [
+        "tables/fig3_sensitivity/inset_data.csv",
+        "tables/fig3_sensitivity/sensitivity_summary_by_system.csv",
+        "tables/case30_restore_sensitivity/sensitivity_summary_by_system.csv",
+    ]),
+    "evaluation/beta_sensitivity": ("Supplement beta figure", [
+        "tables/beta_sensitivity/beta_sensitivity_cct_mae_summary.csv",
+        "tables/beta_sensitivity/fig_beta_sensitivity_three_systems.pdf",
+    ]),
+    "evaluation/dae_timestep": ("Supplement DAE table", [
+        "tables/dae_timestep/dae_timestep_convergence_summary.csv",
+        "tables/dae_timestep/tab_dae_timestep_convergence.tex",
+    ]),
+    "figures/make_figures": ("Paper and appendix figures", [
+        "figures/fig_case30_restore_trajectory.pdf",
+        "figures/fig_main_stability_cct.pdf",
+        "figures/fig_cct_head.pdf",
+        "figures/fig_appendix_case30_restore_full_traj.pdf",
+        "figures/fig_appendix_boundary_sensitivity.pdf",
+    ]),
 }
 
 
 def evaluation_status(results_root: Path) -> list[dict]:
+    """Expected versus present output files, per evaluation notebook."""
     rows = []
-    for notebook, (item, output) in EVALUATION_OUTPUTS.items():
-        path = results_root / output
-        done = path.exists() and (path.is_file() or any(path.glob("*.tex")))
-        rows.append(dict(item=item, source=notebook, required=1, available=int(done)))
+    for notebook, (item, outputs) in EVALUATION_OUTPUTS.items():
+        found = sum((results_root / output).is_file() for output in outputs)
+        rows.append(dict(item=item, source=notebook, required=len(outputs), available=found))
     return rows
 
 
@@ -88,8 +124,8 @@ def _status(row) -> str:
     if row["available"] >= row["required"]:
         return "ready"
     if row["available"] == 0:
-        return "pending" if row["required"] == 1 else "missing all"
-    return f"{row['required'] - row['available']} missing"
+        return "missing"
+    return "partial"
 
 
 def report(runs_root: Path, results_root: Path) -> str:

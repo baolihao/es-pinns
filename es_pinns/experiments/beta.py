@@ -238,7 +238,7 @@ def _load_resume(path, required, betas, ht_ref, force):
         loaded = pd.read_csv(path)
     except pd.errors.EmptyDataError:
         return pd.DataFrame()
-    if not required.issubset(loaded.columns):
+    if "identity" not in loaded.columns or not required.issubset(loaded.columns):
         warnings.warn(f"Ignoring incompatible resume file: {path}")
         return pd.DataFrame()
     return loaded[

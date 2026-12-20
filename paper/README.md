@@ -32,7 +32,7 @@ python -m es_pinns.check_runs
 
 | Result | Notebook | Requires |
 | --- | --- | --- |
-| Table 1, method rows (RMSE) | [`evaluation/benchmark`](evaluation/benchmark.ipynb) | ES-PINN and baselines on `case30_restore`; the bilinear baseline needs only the training data |
+| Table 1, method rows (RMSE) | [`evaluation/benchmark`](evaluation/benchmark.ipynb) | ES-PINN and baselines on `case30_restore`; the bilinear baseline needs only the training data (`methods=["bilinear"]` evaluates it alone) |
 | Table 1, method rows (CCT MAE) | [`evaluation/highres_cct`](evaluation/highres_cct.ipynb) | the same runs, and the ODE cache written by `benchmark` |
 | Table 1, ablation rows | [`evaluation/ablation`](evaluation/ablation.ipynb) | ES-PINN and ablations on `case30_restore` |
 | Table 2, CCT-query runtime | [`evaluation/runtime`](evaluation/runtime.ipynb) | ES-PINN on `case30`; run on one allocated CPU core |

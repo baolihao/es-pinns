@@ -6,15 +6,20 @@
 margin zero), (ii) fresh full-network DAE hard-CCT extraction, (iii) the
 distilled CCT head, and optionally (iv) one complete trajectory. Every timing
 is appended to ``runtime_per_repeat.csv`` as soon as it is measured, and
-completed blocks are skipped when the benchmark is rerun.
+completed blocks are skipped when the benchmark is rerun. A timing is reused
+only if it was measured on the same hardware, with the same number of threads,
+for the same checkpoint, severities, clearing-time grid and evaluation
+settings; anything else is measured again.
 """
 
 from __future__ import annotations
 
 import functools
 import json
+import os
 import platform
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -27,7 +32,9 @@ from scipy.special import logsumexp
 from es_pinns.cct_head import load_cct_head, predict_cct_head
 from es_pinns.config import load_config
 from es_pinns.faults import build_fault_dynamics, build_post_fault_y_red
-from es_pinns.runs import load_run_model, seed_runs
+from es_pinns.runs import (
+    checkpoint_identity, file_digest, identity_digest, load_run_model, seed_runs, setup_identity,
+)
 from es_pinns.simulation import (
     assert_event_grid_aligned, run_dae_case, run_ode_case, run_pinn_case,
 )
@@ -64,6 +71,24 @@ def _assert_finite_trajectory(traj):
     if not (np.all(np.isfinite(traj.t)) and np.all(np.isfinite(traj.delta))
             and np.all(np.isfinite(traj.omega))):
         raise FloatingPointError(f"{traj.source} trajectory contains non-finite values.")
+
+
+def _cpu_name():
+    try:
+        with open("/proc/cpuinfo") as handle:
+            for line in handle:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
+
+
+def _cpu_count():
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count()
 
 
 def _first_transition(row):
@@ -227,6 +252,13 @@ class RuntimeBenchmark:
                 self.heads[case] = load_cct_head(head_path, map_location="cpu")
             print(case, "checkpoint=", checkpoint.name, "head=", head_path.exists())
         self.alphas = {case: self._unseen_alphas(self.configs[case]) for case in self.cases}
+        self.hardware = (torch.cuda.get_device_name(0) if device == "cuda" else _cpu_name())
+        self.threads = {"torch": torch.get_num_threads(),
+                        "interop": torch.get_num_interop_threads(), "cpus": _cpu_count()}
+        self.checkpoint_id = {case: checkpoint_identity(self.runs[case], "es_pinn")
+                              for case in self.cases}
+        self.identity = {case: self._identity(case) for case in self.cases}
+        self._drop_stale_rows()
 
     # -- setup -----------------------------------------------------------------
 
@@ -248,6 +280,30 @@ class RuntimeBenchmark:
                                   load_config(RUNTIME_CASES[case]["setup"]))
         finally:
             torch.cuda.is_available, torch.backends.mps.is_available = original_cuda, original_mps
+
+    def _identity(self, case):
+        """Everything a timing of this pass depends on."""
+        head_path = self.runs[case] / "report" / "cct_head.pt"
+        return identity_digest(
+            protocol=PROTOCOL, device=self.device, hardware=self.hardware, threads=self.threads,
+            setup=setup_identity(self.systems[case], self.configs[case]),
+            checkpoint=self.checkpoint_id[case],
+            head=file_digest(head_path) if case in self.heads else None,
+            alphas=self.alphas[case], tc_grid=self.tc_grid, beta=self.beta,
+            smooth_abs_eps=self.smooth_abs_eps, root_xtol=self.root_xtol)
+
+    def _drop_stale_rows(self):
+        """Forget timings of this pass measured under another identity."""
+        device = self.device.upper()
+        kept = [r for r in self.rows if not (
+            r.get("case") in self.identity and r.get("device") == device
+            and str(r.get("identity")) != self.identity[r["case"]])]
+        if len(kept) != len(self.rows):
+            print(f"Discarding {len(self.rows) - len(kept)} {device} timings measured "
+                  "under other settings.")
+            self.rows = kept
+            if self.raw_path.exists():
+                self._save()
 
     def _unseen_alphas(self, cfg):
         """Midpoints between training severities, thinned to ``n_severities``."""
@@ -368,11 +424,11 @@ class RuntimeBenchmark:
     def _mask(self, frame, case, method, device, task):
         return (frame["case"].eq(case) & frame["method"].eq(method)
                 & frame["device"].eq(device) & frame["task"].eq(task)
-                & frame["protocol"].eq(PROTOCOL))
+                & frame["identity"].astype(str).eq(self.identity[case]))
 
     def _block_count(self, case, method, device, task):
         frame = pd.DataFrame(self.rows)
-        if frame.empty or not {"case", "method", "device", "task", "protocol"}.issubset(frame.columns):
+        if frame.empty or not {"case", "method", "device", "task", "identity"}.issubset(frame.columns):
             return 0
         return int(self._mask(frame, case, method, device, task).sum())
 
@@ -380,12 +436,11 @@ class RuntimeBenchmark:
         self.rows = [r for r in self.rows if not (
             r.get("case") == case and r.get("method") == method
             and r.get("device") == device and r.get("task") == task
-            and r.get("protocol") == PROTOCOL
         )]
 
     def _completed_alphas(self, case, method, device, task):
         frame = pd.DataFrame(self.rows)
-        required = {"case", "method", "device", "task", "protocol", "alpha"}
+        required = {"case", "method", "device", "task", "identity", "alpha"}
         if frame.empty or not required.issubset(frame.columns):
             return set()
         mask = self._mask(frame, case, method, device, task)
@@ -399,7 +454,10 @@ class RuntimeBenchmark:
             "method": method, "device": device, "task": task,
             "repeat": repeat, "elapsed_s": float(elapsed),
             "alpha": float(alpha), "t_clear_s": float(t_clear),
-            "protocol": PROTOCOL, "source": source, "cct_s": float(cct_s),
+            "protocol": PROTOCOL, "identity": self.identity[case],
+            "checkpoint_id": self.checkpoint_id[case], "hardware": self.hardware,
+            "torch_threads": self.threads["torch"], "cpus": self.threads["cpus"],
+            "source": source, "cct_s": float(cct_s),
             "n_dae_rollouts": float(n_dae_rollouts),
             "n_solver_failures": float(n_solver_failures),
             "status": str(status), "inner_repeats": int(inner_repeats),
@@ -521,7 +579,7 @@ class RuntimeBenchmark:
                 )
                 self._save()
                 pd.DataFrame([r for r in self.rows if (
-                    r.get("protocol") == PROTOCOL and r.get("method") == method
+                    r.get("identity") == self.identity[case] and r.get("method") == method
                     and r.get("task") == task
                 )]).to_csv(self.dae_detail_path, index=False)
                 rollouts = np.nan if result is None else result["n_dae_rollouts"]
@@ -574,7 +632,18 @@ class RuntimeBenchmark:
     def summary(self) -> pd.DataFrame:
         """Median and spread of the successful timings per case, method, device and task."""
         frame = pd.read_csv(self.raw_path)
-        frame = frame[frame["protocol"].eq(PROTOCOL)].copy()
+        if "identity" not in frame.columns:
+            raise RuntimeError(f"{self.raw_path} predates timing identities; rerun the benchmark.")
+        frame = frame[frame["protocol"].eq(PROTOCOL) & frame["identity"].notna()].copy()
+        # Within this pass only current timings remain; rows of the other pass must
+        # come from the same checkpoint and a single setting.
+        for case, rows in frame.groupby("case"):
+            if rows["checkpoint_id"].nunique() > 1:
+                warnings.warn(f"{case}: CPU and CUDA timings come from different checkpoints; "
+                              "rerun the other device pass.")
+        mixed = frame.groupby(["case", "device"])["identity"].nunique()
+        if (mixed > 1).any():
+            raise RuntimeError(f"Timings measured under different settings: {mixed[mixed > 1]}")
         group_cols = ["case", "system", "method", "device", "task"]
         coverage = frame.groupby(group_cols, as_index=False).agg(
             attempted=("status", "size"),
@@ -594,6 +663,8 @@ class RuntimeBenchmark:
             ),
         )
         summary = summary.merge(coverage, on=group_cols, how="outer")
+        settings = frame.groupby(group_cols, as_index=False)[["hardware", "torch_threads", "cpus"]].first()
+        summary = summary.merge(settings, on=group_cols, how="left")
         summary.to_csv(self.summary_path, index=False)
         return summary
 

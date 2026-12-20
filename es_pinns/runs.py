@@ -318,16 +318,32 @@ def _identity_path(cache_path: Path) -> Path:
     return cache_path.with_name(cache_path.name + ".identity")
 
 
+def cache_record(cache_path: str | Path) -> dict:
+    """What the sidecar of ``cache_path`` records: its identity and any components."""
+    sidecar = _identity_path(Path(cache_path))
+    if not sidecar.exists():
+        return {}
+    text = sidecar.read_text().strip()
+    try:
+        record = json.loads(text)
+    except ValueError:
+        record = None
+    return record if isinstance(record, dict) else {"identity": text}
+
+
 def cache_is_current(cache_path: str | Path, identity: str) -> bool:
     """True if ``cache_path`` exists and was written for ``identity``."""
-    cache_path = Path(cache_path)
-    sidecar = _identity_path(cache_path)
-    return cache_path.exists() and sidecar.exists() and sidecar.read_text().strip() == identity
+    return Path(cache_path).exists() and cache_record(cache_path).get("identity") == identity
 
 
-def mark_cache(cache_path: str | Path, identity: str) -> None:
-    """Record the identity of a cache file that has just been written."""
-    _identity_path(Path(cache_path)).write_text(identity + "\n")
+def mark_cache(cache_path: str | Path, identity: str, **components) -> None:
+    """Record the identity of a cache file that has just been written.
+
+    ``components`` (for example the checkpoint digest) let other collectors
+    check the part of the identity they depend on.
+    """
+    record = {"identity": identity, **components}
+    _identity_path(Path(cache_path)).write_text(json.dumps(record, sort_keys=True) + "\n")
 
 
 def load_run_arrays(run_path: str | Path, full_checkpoint: str | Path):

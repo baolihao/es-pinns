@@ -513,7 +513,8 @@ def evaluate_boundary_sensitivity(
 
     inset = per_alpha_df.loc[:, [
         "case", "system", "run_name", "seed", "alpha",
-        "reference_s_per_alpha", "implicit_s_per_alpha", "valid_comparison",
+        "reference_s_per_alpha", "implicit_s_per_alpha", "valid_reference", "valid_model",
+        "valid_comparison",
     ]].rename(columns={"reference_s_per_alpha": "ode_s_per_alpha",
                        "implicit_s_per_alpha": "model_s_per_alpha"})
     inset.to_csv(output_dir / "inset_data.csv", index=False)

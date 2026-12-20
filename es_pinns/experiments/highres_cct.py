@@ -23,13 +23,14 @@ import numpy as np
 import pandas as pd
 import torch
 
-from es_pinns.config import load_config
+from es_pinns.config import fault_config, load_config, system_path
 from es_pinns.experiments import benchmark as protocol
 from es_pinns.runs import (
-    checkpoint_identity, identity_digest, load_run_model, read_resume_csv, resumable_rows, seed_runs,
-    setup_identity,
+    cache_record, checkpoint_identity, identity_digest, load_run_model, read_resume_csv, resumable_rows,
+    seed_runs, setup_identity,
 )
 from es_pinns.stability import HighResolutionModelMargin
+from es_pinns.system import PowerSystem
 
 SETUP = "case30_restore"
 REFERENCE_VERSION = "highres_physical_cct"
@@ -75,13 +76,15 @@ class HighResolutionCCT:
     """Root-refined ODE and learned CCTs on the held-out severities."""
 
     def __init__(self, runs_root, output_dir, coarse_cache_dir, *, seeds=range(5),
-                 include_bilinear=True):
+                 include_bilinear=True, methods=None):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.seeds = {int(seed) for seed in seeds}
         self.config = load_config(SETUP)
         self.runs_root = Path(runs_root)
-        self.methods = [key for key in METHOD_ORDER if include_bilinear or key not in DETERMINISTIC]
+        from es_pinns.experiments.benchmark_tables import select_methods
+
+        self.methods = select_methods(methods, include_bilinear)
         self.runs = {
             # The bilinear baseline has no checkpoint; it shares the evaluation
             # caches written by the benchmark collector under runs/.
@@ -91,12 +94,7 @@ class HighResolutionCCT:
         }
         self._load_coarse_maps(Path(coarse_cache_dir))
 
-        # The training severities come from an ES-PINN run of the benchmark.
-        model, self.system, self.cfg, _, _, _ = self._load("ours", self.runs["ours"][0])
-        del model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        self.system, self.cfg = PowerSystem(system_path(self.config)), fault_config(self.config)
         self.alpha_eval = protocol.heldout_severities(self.alpha_grid, self.cfg.alphas)
         if len(self.alpha_eval) == 0:
             raise RuntimeError("No held-out severity rows.")
@@ -213,9 +211,13 @@ class HighResolutionCCT:
 
     # -- models ----------------------------------------------------------------
 
-    def _saved_coarse_model_map(self, run_dir):
+    def _saved_coarse_model_map(self, run_dir, model_id):
+        """Margin map of the benchmark collector, if it was computed for this model."""
         path = run_dir / "report" / "eval_dense101_cases.csv"
         if not path.exists():
+            return None
+        if cache_record(path).get("model") != model_id:
+            warnings.warn(f"Ignoring coarse map computed for another model: {path}")
             return None
         frame = pd.read_csv(path)
         if not {"alpha", "t_clear", "model_margin"}.issubset(frame.columns):
@@ -236,14 +238,16 @@ class HighResolutionCCT:
             return None
         return matrix
 
-    def _run_identity(self, method_key, run_dir):
+    def _model_identity(self, method_key, run_dir):
         if method_key in DETERMINISTIC:
             from es_pinns.experiments.benchmark_tables import bilinear_identity
 
-            model = bilinear_identity(self.runs_root, self.config)
-        else:
-            model = checkpoint_identity(run_dir, METHOD_SPECS[method_key]["method"])
-        return identity_digest(model=model, reference=self.reference_identity, **self._protocol())
+            return bilinear_identity(self.runs_root, self.config)
+        return checkpoint_identity(run_dir, METHOD_SPECS[method_key]["method"])
+
+    def _run_identity(self, method_key, run_dir):
+        return identity_digest(model=self._model_identity(method_key, run_dir),
+                               reference=self.reference_identity, **self._protocol())
 
     def model_ccts(self, *, force=False) -> pd.DataFrame:
         """Root-refined learned CCT of every selected run at every held-out severity.
@@ -276,7 +280,7 @@ class HighResolutionCCT:
                 model, _, cfg, _, _, checkpoint = self._load(method_key, run_dir)
                 if not all(getattr(cfg, f) == getattr(self.cfg, f) for f in REFERENCE_FIELDS):
                     raise RuntimeError(f"Reference configuration mismatch in {run_dir}")
-                coarse = self._saved_coarse_model_map(run_dir)
+                coarse = self._saved_coarse_model_map(run_dir, self._model_identity(method_key, run_dir))
                 start = time.perf_counter()
                 rows = []
                 for index, alpha in enumerate(self.alpha_eval, 1):

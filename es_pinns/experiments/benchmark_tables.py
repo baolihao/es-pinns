@@ -147,15 +147,27 @@ def bilinear_identity(runs_root, config) -> str:
     return file_digest(x_path, y_path)
 
 
+def select_methods(methods=None, include_bilinear=True) -> list[str]:
+    """Method keys in table order: all of them, or the ones named in ``methods``."""
+    if methods is None:
+        return [key for key in METHOD_ORDER if include_bilinear or key not in DETERMINISTIC]
+    unknown = set(methods) - set(METHOD_ORDER)
+    if unknown:
+        raise ValueError(f"Unknown methods {sorted(unknown)}; choose from {METHOD_ORDER}.")
+    return [key for key in METHOD_ORDER if key in methods]
+
+
 class RestoreBenchmark:
     """Evaluation and tables of the restore benchmark for a set of seeds.
 
     The bilinear baseline has no checkpoint; its evaluation caches go to
     ``runs/case30_restore/bilinear/seed0/report/`` like those of a trained run.
+    ``methods`` restricts the evaluation to some of ``METHOD_ORDER``; with
+    ``methods=["bilinear"]`` no trained model is needed.
     """
 
     def __init__(self, runs_root, output_dir, *, seeds=range(5), force=False,
-                 model_case_batch=128, include_bilinear=True):
+                 model_case_batch=128, include_bilinear=True, methods=None):
         self.runs_root = Path(runs_root)
         self.output_dir = Path(output_dir)
         self.reference_cache_dir = self.output_dir / "reference_cache"
@@ -177,7 +189,7 @@ class RestoreBenchmark:
             "mild_extrap": {"alpha": protocol.EXTRAP_ALPHA_GRID,
                             "t_clear": protocol.DENSE_T_CLEAR_GRID.copy(), "version": "alpha102_120"},
         }
-        self.methods = [key for key in METHOD_ORDER if include_bilinear or key not in DETERMINISTIC]
+        self.methods = select_methods(methods, include_bilinear)
         self.runs = {
             key: ([self.runs_root / SETUP / "bilinear" / "seed0"] if key in DETERMINISTIC else
                   list(seed_runs(self.runs_root, SETUP, METHOD_SPECS[key]["method"], self.seeds).values()))
@@ -359,6 +371,8 @@ class RestoreBenchmark:
         model = None
         if cache_is_current(cases_path, identity) and not self.force:
             case_frame = pd.read_csv(cases_path)
+            # Rewrite the record so that it names the model (read by highres_cct).
+            mark_cache(cases_path, identity, model=self._model_identity(method_key, run_dir))
             print(f"[CACHE] {method_key} {spec_name} <- {cases_path}")
         else:
             model, system, cfg, train_alpha, train_tc = self._load(method_key, run_dir)
@@ -372,7 +386,7 @@ class RestoreBenchmark:
             case_frame.insert(0, "evaluation_version", spec["version"])
             cases_path.parent.mkdir(parents=True, exist_ok=True)
             case_frame.to_csv(cases_path, index=False)
-            mark_cache(cases_path, identity)
+            mark_cache(cases_path, identity, model=self._model_identity(method_key, run_dir))
             print(f"[CSV] {cases_path}")
         extrap = (self._extrap_model_cct(method_key, run_dir, case_frame, model)
                   if spec_name == "mild_extrap" else None)
@@ -485,7 +499,10 @@ class RestoreBenchmark:
                     frame["run_dir"] = str(run_dir)
                     frames.append(frame)
         runs = pd.concat(frames, ignore_index=True)
-        if set(runs["protocol"]) != set(PROTOCOL_ORDER):
+        # Interpolation is scored only on held-out severities inside the training range.
+        expected = (set(PROTOCOL_ORDER) if any(k not in DETERMINISTIC for k in self.methods)
+                    else {"main_offgrid"})
+        if set(runs["protocol"]) != expected:
             raise RuntimeError(f"Incomplete protocol set: {sorted(runs['protocol'].unique())}")
         deterministic = {METHOD_SPECS[key]["label"] for key in DETERMINISTIC}
         for (method, name), group in runs.groupby(["method", "protocol"]):
@@ -502,6 +519,8 @@ class RestoreBenchmark:
         tables = {}
         for name, title in TRAJECTORY_TITLES.items():
             rows = summary[summary["protocol"].eq(name)]
+            if rows.empty:
+                continue   # no selected method is scored on this protocol
             table = pd.DataFrame({
                 "Method": rows["method"],
                 r"Rotor-angle RMSE (rad)": [mean_std_text(m, s, 5) for m, s in zip(
@@ -527,6 +546,8 @@ class RestoreBenchmark:
 
         tables = {}
         for name in ["main_offgrid", "matched51", "mild_extrap"]:
+            if not summary["protocol"].eq(name).any():
+                continue
             specs = [
                 (r"Rotor-angle RMSE (rad) $\downarrow$", "delta_rmse_rad", 5),
                 (r"Speed RMSE (p.u.) $\downarrow$", "omega_rmse_pu", 6),
@@ -656,6 +677,9 @@ class RestoreBenchmark:
                     "sensitivity_n_finite_root": int(np.sum(finite_root)),
                     "sensitivity_n_unconditioned": int(np.sum(finite_root & ~conditioned)),
                 })
+        if not runs:
+            print("No selected method has a differentiable boundary; root sensitivity skipped.")
+            return dict(runs=pd.DataFrame(), summary=pd.DataFrame(), paper=pd.DataFrame())
         runs = pd.DataFrame(runs)
         summary = self._aggregate(runs, [
             "sensitivity_mae_ms_per_alpha", "sensitivity_max_abs_ms_per_alpha", "sensitivity_corr",

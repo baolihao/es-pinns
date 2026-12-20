@@ -422,40 +422,29 @@ def sparse_dae_reference(data, systems_dir, output_dir, *, alpha_points=21, dt_s
 def fig3_inset_data(data, sensitivity_dir) -> tuple[dict, pd.DataFrame]:
     """Inset curves and their agreement, per system.
 
-    Both curves come from ``paper/evaluation/boundary_sensitivity.ipynb``: the
-    model curve is the implicit slope at the root-refined learned boundary of
-    the plotted run (``inset_data.csv``), the reference holds the valid
-    independent ODE slopes.
+    Both curves come from ``inset_data.csv`` of
+    ``paper/evaluation/boundary_sensitivity.ipynb`` for the plotted run (seed
+    0): the implicit slope at the root-refined learned boundary and the valid
+    independent ODE slopes. The agreement uses the same valid severities as
+    that notebook, so it equals its seed-0 summary.
     """
-    sensitivity_dir = Path(sensitivity_dir)
-    learned = pd.read_csv(sensitivity_dir / "inset_data.csv")
+    from es_pinns.experiments.sensitivity import sensitivity_metrics
+
+    frame = pd.read_csv(Path(sensitivity_dir) / "inset_data.csv")
     inset_data, rows = {}, []
     for item in data:
-        sub = learned[learned["case"].eq(item["key"]) & learned["seed"].eq(0)]
-        model = pd.DataFrame({
-            "alpha": sub["alpha"].to_numpy(float),
-            "model": sub["model_s_per_alpha"].to_numpy(float),
-        })
-        model = model[np.isfinite(model["alpha"]) & np.isfinite(model["model"])].sort_values("alpha")
-        ref = pd.read_csv(sensitivity_dir / f"{item['key']}_ode_sensitivity_reference.csv")
-        ref = ref[ref["margin_kind"].eq("smooth") & ref["valid_reference"].astype(bool)]
-        ref = pd.DataFrame({
-            "alpha": ref["alpha"].to_numpy(float),
-            "ode": ref["reference_s_per_alpha"].to_numpy(float),
-        }).sort_values("alpha")
+        sub = frame[frame["case"].eq(item["key"]) & frame["seed"].eq(0)].sort_values("alpha")
+        alpha = sub["alpha"].to_numpy(float)
+        model_slope, ode_slope = sub["model_s_per_alpha"].to_numpy(float), sub["ode_s_per_alpha"].to_numpy(float)
+        shown_model = np.isfinite(alpha) & np.isfinite(model_slope)
+        shown_ode = sub["valid_reference"].astype(bool).to_numpy() & np.isfinite(ode_slope)
+        model = pd.DataFrame({"alpha": alpha[shown_model], "model": model_slope[shown_model]})
+        ref = pd.DataFrame({"alpha": alpha[shown_ode], "ode": ode_slope[shown_ode]})
         inset_data[item["key"]] = (model, ref)
 
-        # Compare on severities present in both (same report alpha grid).
-        both = model.assign(key=np.round(model["alpha"], 8)).merge(
-            ref.assign(key=np.round(ref["alpha"], 8)), on="key", suffixes=("_m", "_r"))
-        p, q = both["model"].to_numpy(), both["ode"].to_numpy()
-        if len(p) < 2:
-            metrics = dict(n=len(p), corr=np.nan, rel_l2=np.nan, sign=np.nan)
-        else:
-            metrics = dict(n=len(p), corr=float(np.corrcoef(p, q)[0, 1]),
-                           rel_l2=float(np.linalg.norm(p - q) / np.linalg.norm(q)),
-                           sign=float(np.mean(np.sign(p) == np.sign(q))))
-        rows.append(dict(system=item["system"], **metrics))
+        metrics = sensitivity_metrics(model_slope, ode_slope, sub["valid_comparison"].astype(bool))
+        rows.append(dict(system=item["system"], n=metrics["n_valid"], corr=metrics["sensitivity_corr"],
+                         rel_l2=metrics["sensitivity_nrmse"], sign=metrics["sign_agreement"]))
     return inset_data, pd.DataFrame(rows)
 
 
