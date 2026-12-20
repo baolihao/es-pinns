@@ -47,3 +47,24 @@ def test_rejects_incomplete_grid():
                   [0.0, 0.2, 0.8], [1.0, 0.2, 0.8]])
     with pytest.raises(ValueError):
         BilinearTrajectoryInterpolator(x, _field(*x.T))
+
+
+def test_identity_generates_missing_training_data(tmp_path, monkeypatch):
+    """A fresh clone has no training data; the bilinear baseline creates it."""
+    from es_pinns.config import load_config
+    from es_pinns.experiments import benchmark_tables
+
+    calls = []
+
+    def fake_generation(system, cfg, directory):
+        calls.append(directory)
+        x_path, y_path, params_path = benchmark_tables.training_data_paths(directory, cfg)
+        x_path.parent.mkdir(parents=True, exist_ok=True)
+        for path in (x_path, y_path, params_path):
+            path.write_bytes(b"data")
+
+    monkeypatch.setattr(benchmark_tables, "load_training_data", fake_generation)
+    config = load_config(benchmark_tables.SETUP)
+    first = benchmark_tables.bilinear_identity(tmp_path, config)
+    second = benchmark_tables.bilinear_identity(tmp_path, config)
+    assert len(calls) == 1 and first == second

@@ -141,9 +141,15 @@ def load_bilinear(runs_root, config):
 
 
 def bilinear_identity(runs_root, config) -> str:
-    """Content digest of the training data that defines the bilinear baseline."""
+    """Content digest of the training data that defines the bilinear baseline.
+
+    The training data are generated first if this clone has none yet.
+    """
     cfg = fault_config(config)
-    x_path, y_path, _ = training_data_paths(data_dir(runs_root, SETUP), cfg)
+    directory = data_dir(runs_root, SETUP)
+    x_path, y_path, params_path = training_data_paths(directory, cfg)
+    if not (x_path.exists() and y_path.exists() and params_path.exists()):
+        load_training_data(PowerSystem(system_path(config)), cfg, directory)
     return file_digest(x_path, y_path)
 
 
