@@ -48,9 +48,20 @@ pip install -e ".[notebooks]"
 
 Requires Python 3.10+ and PyTorch 2.0+.
 
+## Examples
+
+Two short notebooks run without a trained model:
+
+- [`critical_clearing_time`](examples/critical_clearing_time.ipynb) shows how
+  a 10 ms change in clearing time decides between recovery and loss of
+  synchronism, and traces the CCT boundary by simulation.
+- [`event_structure`](examples/event_structure.ipynb) checks on an untrained
+  ES-PINN that the event conditions hold before any training.
+
 ## Usage
 
-After training seed 0 of `case30_restore` with `01_train_es_pinn`:
+After training seed 0 of `case30_restore` with
+[`paper/training/train_es_pinn`](paper/training/train_es_pinn.ipynb):
 
 ```python
 from es_pinns import load_run
@@ -74,29 +85,8 @@ lower-level functions in `es_pinns.stability`.
 
 ## Reproducing the paper
 
-Run the notebooks in order. `SETUP`, `METHOD`, `VARIANT`, `MODEL` and `SEED` are
-set in the first cell or through `ES_PINNS_*` environment variables.
-
-<details>
-<summary>Notebooks and the outputs they produce</summary>
-
-| Notebook | Output |
-| --- | --- |
-| `01_train_es_pinn` | ES-PINN on `case9`, `case14`, `case30` (seed 0) and `case30_restore` (seeds 0-4) |
-| `02_train_baseline` | Vanilla PINN, Enhanced XPINN, PI-DeepONet on `case30_restore` (seeds 0-4) |
-| `03_train_ablation` | ablations on `case30_restore` (seeds 0-4) |
-| `04_train_low_data` | separate and MoE models for the low-data experiment (seeds 0-4) |
-| `05_table_benchmark` | Table 1 and supplement benchmark tables |
-| `06_table_ablation` | Table 1 ablation rows |
-| `07_table_low_data` | supplement low-data table |
-| `08_highres_cct` | supplement high-resolution CCT table |
-| `09_beta_sensitivity` | supplement β-sensitivity table and figure |
-| `10_fig3_sensitivity` | Fig. 3 insets |
-| `11_runtime` | runtime table |
-| `12_dae_timestep` | supplement DAE time-step table |
-| `13_make_figures` | Fig. 2, 3, 4 and supplement figures |
-
-</details>
+[`paper/`](paper/README.md) contains the notebooks that train every model and
+recompute every table and figure, with a map from each result to its notebook.
 
 ## Layout
 
@@ -116,7 +106,8 @@ es_pinns/            the library
   experiments/       protocols of the paper tables (benchmark.py defines Table 1)
 configs/             one YAML file per experimental setup
 systems/             IEEE 9-, 14- and 30-bus cases
-notebooks/           training, tables and figures
+examples/            short notebooks that need no trained model
+paper/               training, evaluation and figure notebooks of the paper
 tests/
 ```
 

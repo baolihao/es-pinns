@@ -1,9 +1,9 @@
 """Benchmark protocol of the IEEE 30-bus restore tables.
 
 This module is the single definition of how the paper scores a model against
-the reduced-ODE reference. It is used by ``05_table_benchmark``,
-``06_table_ablation`` (through :mod:`es_pinns.experiments.ablation`),
-``07_table_low_data`` and ``08_highres_cct``.
+the reduced-ODE reference. It is used by the notebooks ``benchmark``,
+``ablation`` (through :mod:`es_pinns.experiments.ablation`), ``low_data``
+and ``highres_cct`` in ``paper/evaluation/``.
 
 Held-out pairs
     Models are trained on a 51 x 51 grid of severities ``alpha`` and clearing
