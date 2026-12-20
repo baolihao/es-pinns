@@ -1,7 +1,8 @@
 """Collector of the IEEE 30-bus restore benchmark tables (Table 1 and supplement).
 
-Evaluates the seed 0-4 checkpoints of ES-PINN and the three baselines on
-three disjoint views of the benchmark, all defined in
+Evaluates the seed 0-4 checkpoints of ES-PINN and the three neural
+baselines, and the deterministic bilinear interpolation baseline, on three
+disjoint views of the benchmark, all defined in
 :mod:`es_pinns.experiments.benchmark`:
 
 ``main_offgrid``
@@ -29,7 +30,13 @@ import pandas as pd
 
 from es_pinns.config import load_config
 from es_pinns.experiments import benchmark as protocol
-from es_pinns.runs import checkpoint_paths, load_run_model, seed_runs
+from es_pinns.config import fault_config, system_path
+from es_pinns.models.interpolation import BilinearTrajectoryInterpolator
+from es_pinns.runs import (
+    cache_is_current, checkpoint_identity, checkpoint_paths, data_dir, file_digest, identity_digest,
+    load_run_model, load_training_data, mark_cache, seed_runs, setup_identity, training_data_paths,
+)
+from es_pinns.system import PowerSystem
 
 SETUP = "case30_restore"
 SUMMARY_VERSION = "root_refined"
@@ -38,12 +45,15 @@ PROTOCOL_ORDER = {"main_offgrid": 0, "matched51": 1, "mild_extrap": 2}
 
 # method key -> label, run directory name and report prefix
 METHOD_SPECS = {
+    "bilinear": {"label": "Bilinear interpolation", "method": "bilinear", "metric_prefix": "bilinear"},
     "vanilla": {"label": "Vanilla PINN", "method": "vanilla_pinn", "metric_prefix": "vanilla"},
     "xpinn": {"label": "Enhanced XPINN", "method": "xpinn", "metric_prefix": "xpinn"},
     "deeponet": {"label": "PI-DeepONet", "method": "pi_deeponet", "metric_prefix": "deeponet"},
     "ours": {"label": "ES-PINN", "method": "es_pinn", "metric_prefix": "pinn"},
 }
-METHOD_ORDER = ["vanilla", "xpinn", "deeponet", "ours"]
+METHOD_ORDER = ["bilinear", "vanilla", "xpinn", "deeponet", "ours"]
+# Deterministic, training-free methods: one evaluation, only on held-out interpolation pairs.
+DETERMINISTIC = {"bilinear"}
 
 METRIC_COLUMNS = [
     "delta_rmse_rad", "omega_rmse_pu", "max_sep_mae_deg",
@@ -119,11 +129,33 @@ def _seed_from_run(run_dir: Path):
     return int(match.group(1)) if match else 0
 
 
+def load_bilinear(runs_root, config):
+    """Bilinear baseline built from the shared training data of a setup.
+
+    Returns ``(interpolator, system, cfg)``.
+    """
+    system, cfg = PowerSystem(system_path(config)), fault_config(config)
+    X_train, Y_train, _ = load_training_data(system, cfg, data_dir(runs_root, SETUP))
+    shape = (cfg.n_alpha, len(cfg.t_clears))
+    return BilinearTrajectoryInterpolator(X_train, Y_train, expected_shape=shape), system, cfg
+
+
+def bilinear_identity(runs_root, config) -> str:
+    """Content digest of the training data that defines the bilinear baseline."""
+    cfg = fault_config(config)
+    x_path, y_path, _ = training_data_paths(data_dir(runs_root, SETUP), cfg)
+    return file_digest(x_path, y_path)
+
+
 class RestoreBenchmark:
-    """Evaluation and tables of the restore benchmark for a set of seeds."""
+    """Evaluation and tables of the restore benchmark for a set of seeds.
+
+    The bilinear baseline has no checkpoint; its evaluation caches go to
+    ``runs/case30_restore/bilinear/seed0/report/`` like those of a trained run.
+    """
 
     def __init__(self, runs_root, output_dir, *, seeds=range(5), force=False,
-                 model_case_batch=128):
+                 model_case_batch=128, include_bilinear=True):
         self.runs_root = Path(runs_root)
         self.output_dir = Path(output_dir)
         self.reference_cache_dir = self.output_dir / "reference_cache"
@@ -132,26 +164,57 @@ class RestoreBenchmark:
         self.force = force
         self.model_case_batch = model_case_batch
         self.config = load_config(SETUP)
+        self.system, self.cfg = PowerSystem(system_path(self.config)), fault_config(self.config)
+        self.setup_id = setup_identity(self.system, self.cfg)
+        self._model_ids = {}
+        self.protocol_id = identity_digest(
+            h_t=protocol.HT_REF_S, ode=(protocol.ODE_RTOL, protocol.ODE_ATOL),
+            root=(protocol.ROOT_XTOL_S, protocol.ROOT_RTOL),
+            smooth=(protocol.SMOOTH_BETA, protocol.SMOOTH_ABS_EPS))
         self.specs = {
             "dense101": {"alpha": protocol.DENSE_ALPHA_GRID, "t_clear": protocol.DENSE_T_CLEAR_GRID,
                          "version": "dense101"},
             "mild_extrap": {"alpha": protocol.EXTRAP_ALPHA_GRID,
                             "t_clear": protocol.DENSE_T_CLEAR_GRID.copy(), "version": "alpha102_120"},
         }
+        self.methods = [key for key in METHOD_ORDER if include_bilinear or key not in DETERMINISTIC]
         self.runs = {
-            key: list(seed_runs(self.runs_root, SETUP, METHOD_SPECS[key]["method"], self.seeds).values())
-            for key in METHOD_ORDER
+            key: ([self.runs_root / SETUP / "bilinear" / "seed0"] if key in DETERMINISTIC else
+                  list(seed_runs(self.runs_root, SETUP, METHOD_SPECS[key]["method"], self.seeds).values()))
+            for key in self.methods
         }
 
     def run_table(self) -> pd.DataFrame:
         return pd.DataFrame([
             {"method": METHOD_SPECS[k]["label"], "seed": int(p.name[4:]), "run_dir": str(p)}
-            for k in METHOD_ORDER for p in self.runs[k]
+            for k in self.methods for p in self.runs[k]
         ])
 
     def _load(self, method_key, run_dir):
+        if method_key in DETERMINISTIC:
+            model, system, cfg = load_bilinear(self.runs_root, self.config)
+            return model, system, cfg, np.asarray(cfg.alphas, float), np.asarray(cfg.t_clears, float)
         model, system, cfg, _ = load_run_model(run_dir, METHOD_SPECS[method_key]["method"], self.config)
         return model, system, cfg, np.asarray(cfg.alphas, float), np.asarray(cfg.t_clears, float)
+
+    # -- cache identities ----------------------------------------------------
+
+    def _model_identity(self, method_key, run_dir):
+        key = (method_key, str(run_dir))
+        if key not in self._model_ids:
+            self._model_ids[key] = (bilinear_identity(self.runs_root, self.config)
+                                    if method_key in DETERMINISTIC else
+                                    checkpoint_identity(run_dir, METHOD_SPECS[method_key]["method"]))
+        return self._model_ids[key]
+
+    def _reference_identity(self, spec_name):
+        spec = self.specs[spec_name]
+        return identity_digest(setup=self.setup_id, spec=spec_name, alpha=spec["alpha"], t_clear=spec["t_clear"])
+
+    def _case_identity(self, method_key, run_dir, spec_name):
+        return identity_digest(model=self._model_identity(method_key, run_dir),
+                               reference=self._reference_identity(spec_name),
+                               version=self.specs[spec_name]["version"])
 
     # -- per-run evaluation ----------------------------------------------------
 
@@ -159,7 +222,8 @@ class RestoreBenchmark:
         pairs = protocol.grid_pairs(alpha_grid, tc_grid)
         cache_path = self.reference_cache_dir / (
             f"case30_restore_ode_{spec_name}_a{len(alpha_grid)}_tc{len(tc_grid)}.npz")
-        if cache_path.exists():
+        identity = self._reference_identity(spec_name)
+        if cache_is_current(cache_path, identity):
             with np.load(cache_path) as cached:
                 if (cached["pairs"].shape == pairs.shape and np.allclose(cached["pairs"], pairs)
                         and {"delta_raw", "omega", "margin"}.issubset(cached.files)):
@@ -168,6 +232,7 @@ class RestoreBenchmark:
         t_ref, delta_raw, omega, margin = protocol.ode_reference_states(system, cfg, pairs, label=spec_name)
         np.savez_compressed(cache_path, pairs=pairs, t=t_ref, delta_raw=delta_raw, omega=omega,
                             margin=margin)
+        mark_cache(cache_path, identity)
         print(f"[CACHE] ODE {spec_name} -> {cache_path}")
         return pairs, t_ref, delta_raw, omega, margin
 
@@ -179,14 +244,12 @@ class RestoreBenchmark:
     def _extrap_reference_cct(self, system, cfg, case_frame):
         alpha_grid, tc_grid, coarse_ode = protocol.margin_matrix(case_frame, "ode_margin")
         cache_path = self.reference_cache_dir / "mild_extrap_ode_hard_cct.csv"
-        if cache_path.exists() and not self.force:
-            cached = pd.read_csv(cache_path)
-            if ({"summary_version", "alpha", "ode_hard_cct_s", "ode_status"}.issubset(cached.columns)
-                    and len(cached) == len(alpha_grid)
-                    and cached["summary_version"].eq(SUMMARY_VERSION).all()
-                    and np.allclose(cached["alpha"], alpha_grid)):
-                print(f"[CACHE] high-resolution extrapolation ODE CCT <- {cache_path}")
-                return cached
+        # The coarse brackets come from the cached extrapolation ODE reference.
+        identity = identity_digest(reference=self._reference_identity("mild_extrap"),
+                                   protocol=self.protocol_id, version=SUMMARY_VERSION)
+        if cache_is_current(cache_path, identity) and not self.force:
+            print(f"[CACHE] high-resolution extrapolation ODE CCT <- {cache_path}")
+            return pd.read_csv(cache_path), identity
         rows = []
         for index, alpha in enumerate(alpha_grid):
             ref = protocol.reference_cct(system, cfg, alpha, tc_grid, coarse_ode[index])
@@ -203,24 +266,25 @@ class RestoreBenchmark:
             print(f"[HIGHRES ODE:mild_extrap] {index + 1}/{len(alpha_grid)} alpha={alpha:.3f}")
         result = pd.DataFrame(rows)
         result.to_csv(cache_path, index=False)
+        mark_cache(cache_path, identity)
         print(f"[CSV] {cache_path}")
-        return result
+        return result, identity
 
-    def _extrap_model_cct(self, model, system, cfg, run_dir, case_frame):
+    def _extrap_model_cct(self, method_key, run_dir, case_frame, model=None):
+        """Root-refined extrapolation CCTs of a run; the model is loaded only if needed."""
         alpha_grid, tc_grid, coarse_model = protocol.margin_matrix(case_frame, "model_margin")
         cache_path = run_dir / "report" / "eval_mild_extrap_root_cct.csv"
-        if cache_path.exists() and not self.force:
-            cached = pd.read_csv(cache_path)
-            if ({"summary_version", "alpha", "model_smooth_cct_s", "model_status"}.issubset(cached.columns)
-                    and len(cached) == len(alpha_grid)
-                    and cached["summary_version"].eq(SUMMARY_VERSION).all()
-                    and np.allclose(cached["alpha"], alpha_grid)):
-                print(f"[CACHE] high-resolution extrapolation model CCT <- {cache_path}")
-                return cached
-        reference = self._extrap_reference_cct(system, cfg, case_frame)
+        reference, reference_id = self._extrap_reference_cct(self.system, self.cfg, case_frame)
+        identity = identity_digest(model=self._model_identity(method_key, run_dir),
+                                   reference=reference_id, protocol=self.protocol_id)
+        if cache_is_current(cache_path, identity) and not self.force:
+            print(f"[CACHE] high-resolution extrapolation model CCT <- {cache_path}")
+            return pd.read_csv(cache_path)
+        if model is None:
+            model, _, _, _, _ = self._load(method_key, run_dir)
         rows = []
         for index, alpha in enumerate(alpha_grid):
-            learned = protocol.learned_cct(model, cfg, alpha, tc_grid, coarse_model[index])
+            learned = protocol.learned_cct(model, self.cfg, alpha, tc_grid, coarse_model[index])
             ref = reference.iloc[index]
             rows.append({
                 "summary_version": SUMMARY_VERSION,
@@ -237,11 +301,14 @@ class RestoreBenchmark:
             print(f"[HIGHRES MODEL:mild_extrap] {index + 1}/{len(alpha_grid)} alpha={alpha:.3f}")
         result = pd.DataFrame(rows)
         result.to_csv(cache_path, index=False)
+        mark_cache(cache_path, identity)
         print(f"[CSV] {cache_path}")
         return result
 
     def _protocol_summary(self, method_key, seed, spec_name, case_frame, extrap_cct=None):
         protocols = ["mild_extrap"] if spec_name == "mild_extrap" else ["main_offgrid", "matched51"]
+        if method_key in DETERMINISTIC:
+            protocols = ["main_offgrid"]   # interpolation is exact on the training pairs
         rows = []
         for name in protocols:
             pair_mask = protocol.protocol_mask(case_frame, name)
@@ -284,58 +351,46 @@ class RestoreBenchmark:
         return pd.DataFrame(rows)
 
     def _evaluate_run(self, method_key, run_dir, spec_name, spec):
+        """Score one run on one grid. The case table is reused only while the
+        checkpoint and the ODE reference are unchanged."""
         cases_path, summary_path = self._case_cache_paths(run_dir, spec_name)
         seed = int(run_dir.name[4:])
-        if cases_path.exists() and not self.force:
+        identity = self._case_identity(method_key, run_dir, spec_name)
+        model = None
+        if cache_is_current(cases_path, identity) and not self.force:
             case_frame = pd.read_csv(cases_path)
-            required = {
-                "alpha", "t_clear", "is_training_pair", "delta_sse", "delta_n",
-                "omega_sse", "omega_n", "separation_abs_sum_deg", "separation_n",
-                "model_margin", "ode_margin", "evaluation_version",
-            }
-            if (required.issubset(case_frame.columns)
-                    and len(case_frame) == len(spec["alpha"]) * len(spec["t_clear"])
-                    and case_frame["evaluation_version"].eq(spec["version"]).all()):
-                summary_current = False
-                if summary_path.exists():
-                    cached_summary = pd.read_csv(summary_path)
-                    summary_current = ("summary_version" in cached_summary.columns
-                                       and cached_summary["summary_version"].eq(SUMMARY_VERSION).all())
-                if not summary_current:
-                    model, system, cfg, _, _ = self._load(method_key, run_dir)
-                    extrap = (self._extrap_model_cct(model, system, cfg, run_dir, case_frame)
-                              if spec_name == "mild_extrap" else None)
-                    self._protocol_summary(method_key, seed, spec_name, case_frame, extrap).to_csv(
-                        summary_path, index=False)
-                    del model
-                print(f"[CACHE] {method_key} {spec_name} <- {cases_path}")
-                return
-
-        model, system, cfg, train_alpha, train_tc = self._load(method_key, run_dir)
-        pairs, t_eval, ode_delta, ode_omega, ode_margin = self._ode_reference(
-            system, cfg, spec_name, spec["alpha"], spec["t_clear"])
-        case_frame = protocol.evaluate_cases(
-            model.predict, pairs, t_eval, ode_delta, ode_omega, ode_margin,
-            train_alpha, train_tc, batch=self.model_case_batch,
-            label=f"{METHOD_SPECS[method_key]['label']}:{spec_name}",
-        )
-        case_frame.insert(0, "evaluation_version", spec["version"])
-        cases_path.parent.mkdir(parents=True, exist_ok=True)
-        case_frame.to_csv(cases_path, index=False)
-        extrap = (self._extrap_model_cct(model, system, cfg, run_dir, case_frame)
+            print(f"[CACHE] {method_key} {spec_name} <- {cases_path}")
+        else:
+            model, system, cfg, train_alpha, train_tc = self._load(method_key, run_dir)
+            pairs, t_eval, ode_delta, ode_omega, ode_margin = self._ode_reference(
+                system, cfg, spec_name, spec["alpha"], spec["t_clear"])
+            case_frame = protocol.evaluate_cases(
+                model.predict, pairs, t_eval, ode_delta, ode_omega, ode_margin,
+                train_alpha, train_tc, batch=self.model_case_batch,
+                label=f"{METHOD_SPECS[method_key]['label']}:{spec_name}",
+            )
+            case_frame.insert(0, "evaluation_version", spec["version"])
+            cases_path.parent.mkdir(parents=True, exist_ok=True)
+            case_frame.to_csv(cases_path, index=False)
+            mark_cache(cases_path, identity)
+            print(f"[CSV] {cases_path}")
+        extrap = (self._extrap_model_cct(method_key, run_dir, case_frame, model)
                   if spec_name == "mild_extrap" else None)
         self._protocol_summary(method_key, seed, spec_name, case_frame, extrap).to_csv(
             summary_path, index=False)
-        print(f"[CSV] {cases_path}")
-        print(f"[CSV] {summary_path}")
+        mark_cache(summary_path, identity)
         del model
+
+    def _spec_names(self, method_key):
+        # Interpolation cannot extrapolate beyond the training severities.
+        return ["dense101"] if method_key in DETERMINISTIC else list(self.specs)
 
     def evaluate(self):
         """Evaluate every run on the dense and extrapolation grids (cached per run)."""
-        for method_key in METHOD_ORDER:
+        for method_key in self.methods:
             for run_dir in self.runs[method_key]:
-                for spec_name, spec in self.specs.items():
-                    self._evaluate_run(method_key, run_dir, spec_name, spec)
+                for spec_name in self._spec_names(method_key):
+                    self._evaluate_run(method_key, run_dir, spec_name, self.specs[spec_name])
 
     # -- audit -----------------------------------------------------------------
 
@@ -344,7 +399,9 @@ class RestoreBenchmark:
         from es_pinns.simulation import run_ode_case
 
         rows = []
-        for method_key in METHOD_ORDER:
+        for method_key in self.methods:
+            if method_key in DETERMINISTIC:
+                continue
             for run_dir in self.runs[method_key]:
                 model, system, cfg, _, _ = self._load(method_key, run_dir)
                 checkpoint, _ = checkpoint_paths(run_dir, METHOD_SPECS[method_key]["method"])
@@ -418,21 +475,22 @@ class RestoreBenchmark:
     def protocol_metrics(self) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Per-run protocol metrics and their mean and std over seeds."""
         frames = []
-        for method_key in METHOD_ORDER:
+        for method_key in self.methods:
             for run_dir in self.runs[method_key]:
-                for spec_name in self.specs:
+                for spec_name in self._spec_names(method_key):
                     _, summary_path = self._case_cache_paths(run_dir, spec_name)
-                    if not summary_path.exists():
-                        raise FileNotFoundError(f"Missing {summary_path}. Run evaluate() first.")
+                    if not cache_is_current(summary_path, self._case_identity(method_key, run_dir, spec_name)):
+                        raise FileNotFoundError(f"Missing or outdated {summary_path}. Run evaluate() first.")
                     frame = pd.read_csv(summary_path)
                     frame["run_dir"] = str(run_dir)
                     frames.append(frame)
         runs = pd.concat(frames, ignore_index=True)
         if set(runs["protocol"]) != set(PROTOCOL_ORDER):
             raise RuntimeError(f"Incomplete protocol set: {sorted(runs['protocol'].unique())}")
+        deterministic = {METHOD_SPECS[key]["label"] for key in DETERMINISTIC}
         for (method, name), group in runs.groupby(["method", "protocol"]):
             seeds = set(group["seed"].astype(int))
-            if seeds != self.seeds:
+            if method not in deterministic and seeds != self.seeds:
                 raise RuntimeError(f"Incomplete seeds for {method}/{name}: {sorted(seeds)}")
         runs.to_csv(self.output_dir / "case30_restore_all_protocol_metrics_runs.csv", index=False)
         summary = self._aggregate(runs, METRIC_COLUMNS)
@@ -481,7 +539,9 @@ class RestoreBenchmark:
             rows = []
             for metric, column, decimals in specs:
                 row = {"Metric": metric}
-                for key in METHOD_ORDER:
+                for key in self.methods:
+                    if key in DETERMINISTIC and name != "main_offgrid":
+                        continue
                     method = METHOD_SPECS[key]["label"]
                     row[method] = mean_std_text(*lookup(name, method, column), decimals, percent=False)
                 rows.append(row)
@@ -497,17 +557,12 @@ class RestoreBenchmark:
         from es_pinns.stability import full_model_graph, learned_smooth_margin_derivatives
 
         cache_path = run_dir / "report" / "eval_root_sensitivity.csv"
-        if cache_path.exists() and not self.force:
-            cached = pd.read_csv(cache_path)
-            required = {"sensitivity_version", "method_key", "alpha", "root_cct_s",
-                        "implicit_s_per_alpha", "fd_s_per_alpha", "valid"}
-            if (required.issubset(cached.columns)
-                    and len(cached) == len(protocol.DENSE_ALPHA_GRID)
-                    and cached["sensitivity_version"].eq(SENSITIVITY_VERSION).all()
-                    and cached["method_key"].eq(method_key).all()
-                    and np.allclose(cached["alpha"], protocol.DENSE_ALPHA_GRID)):
-                print(f"[CACHE] root sensitivity <- {cache_path}")
-                return cached
+        identity = identity_digest(cases=self._case_identity(method_key, run_dir, "dense101"),
+                                   protocol=self.protocol_id, version=SENSITIVITY_VERSION,
+                                   min_abs_dt_clear=min_abs_dt_clear, event_grid_tol=event_grid_tol)
+        if cache_is_current(cache_path, identity) and not self.force:
+            print(f"[CACHE] root sensitivity <- {cache_path}")
+            return pd.read_csv(cache_path)
 
         cases_path, _ = self._case_cache_paths(run_dir, "dense101")
         if not cases_path.exists():
@@ -566,6 +621,7 @@ class RestoreBenchmark:
                            & np.isfinite(result["implicit_s_per_alpha"])
                            & np.isfinite(result["fd_s_per_alpha"]))
         result.to_csv(cache_path, index=False)
+        mark_cache(cache_path, identity)
         print(f"[CSV] {cache_path}")
         del model
         return result
@@ -577,7 +633,9 @@ class RestoreBenchmark:
         derivative and no coincidence with a trajectory sample.
         """
         runs = []
-        for method_key in METHOD_ORDER:
+        for method_key in self.methods:
+            if method_key in DETERMINISTIC:
+                continue   # no autograd through an interpolation table
             for run_dir in self.runs[method_key]:
                 frame = self._root_sensitivity_run(method_key, run_dir, min_abs_dt_clear, event_grid_tol)
                 valid = frame["valid"].astype(bool).to_numpy()
@@ -633,7 +691,7 @@ class RestoreBenchmark:
         manifest = {
             "runs_root": str(self.runs_root),
             "method_case_dirs": {key: str(self.runs_root / SETUP / METHOD_SPECS[key]["method"])
-                                 for key in METHOD_ORDER},
+                                 for key in self.methods},
             "resolved_runs": {key: [str(path) for path in paths] for key, paths in self.runs.items()},
             "output_dir": str(self.output_dir),
             "main_protocol": {"grid": "101x101", "excluded_training_grid": "51x51",

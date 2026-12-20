@@ -422,20 +422,22 @@ def sparse_dae_reference(data, systems_dir, output_dir, *, alpha_points=21, dt_s
 def fig3_inset_data(data, sensitivity_dir) -> tuple[dict, pd.DataFrame]:
     """Inset curves and their agreement, per system.
 
-    The model curve holds the valid implicit slopes of the plotted run (its
-    report); the reference holds the valid independent ODE slopes written by
-    ``paper/evaluation/boundary_sensitivity.ipynb``.
+    Both curves come from ``paper/evaluation/boundary_sensitivity.ipynb``: the
+    model curve is the implicit slope at the root-refined learned boundary of
+    the plotted run (``inset_data.csv``), the reference holds the valid
+    independent ODE slopes.
     """
+    sensitivity_dir = Path(sensitivity_dir)
+    learned = pd.read_csv(sensitivity_dir / "inset_data.csv")
     inset_data, rows = {}, []
     for item in data:
-        df = item["boundary"]
-        valid = df["valid"].astype(str).str.lower().isin(["true", "1"])
+        sub = learned[learned["case"].eq(item["key"]) & learned["seed"].eq(0)]
         model = pd.DataFrame({
-            "alpha": df.loc[valid, "alpha"].to_numpy(float),
-            "model": df.loc[valid, "ift_slope"].to_numpy(float),
+            "alpha": sub["alpha"].to_numpy(float),
+            "model": sub["model_s_per_alpha"].to_numpy(float),
         })
         model = model[np.isfinite(model["alpha"]) & np.isfinite(model["model"])].sort_values("alpha")
-        ref = pd.read_csv(Path(sensitivity_dir) / f"{item['key']}_ode_sensitivity_reference.csv")
+        ref = pd.read_csv(sensitivity_dir / f"{item['key']}_ode_sensitivity_reference.csv")
         ref = ref[ref["margin_kind"].eq("smooth") & ref["valid_reference"].astype(bool)]
         ref = pd.DataFrame({
             "alpha": ref["alpha"].to_numpy(float),

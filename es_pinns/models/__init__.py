@@ -1,5 +1,6 @@
 """ES-PINN, its multi-fault mixture-of-experts variant, and the neural
-surrogate baselines used for comparison.
+surrogate baselines used for comparison, and the training-free bilinear
+interpolation baseline.
 """
 
 from __future__ import annotations
@@ -7,6 +8,7 @@ from __future__ import annotations
 from es_pinns.models.baselines import PIDeepONet, VanillaPINN, XPINN
 from es_pinns.models.espinn import ESPINN
 from es_pinns.models.espinn_moe import ESPINNMoE
+from es_pinns.models.interpolation import BilinearTrajectoryInterpolator
 
 # method name -> (checkpoint file stem, report label)
 METHODS = {
@@ -71,4 +73,4 @@ def build_model(method, X_train, Y_train, params, system, config, *, options=Non
     raise ValueError(f"Unknown method {method!r}")
 
 
-__all__ = ["ESPINN", "ESPINNMoE", "METHODS", "PIDeepONet", "VanillaPINN", "XPINN", "build_model"]
+__all__ = ["BilinearTrajectoryInterpolator", "ESPINN", "ESPINNMoE", "METHODS", "PIDeepONet", "VanillaPINN", "XPINN", "build_model"]

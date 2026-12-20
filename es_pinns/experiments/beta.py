@@ -22,9 +22,10 @@ from scipy.optimize import brentq
 from scipy.special import logsumexp
 
 from es_pinns.config import load_config
+from es_pinns.experiments.figures import PAPER_RC as FIGURE_RC
 from es_pinns.experiments.sensitivity import FIG3_CASES
 from es_pinns.faults import build_fault_dynamics, build_post_fault_y_red
-from es_pinns.runs import load_run_model, seed_runs
+from es_pinns.runs import checkpoint_identity, identity_digest, load_run_model, seed_runs, setup_identity
 from es_pinns.simulation import swing_rhs
 
 EVAL_VERSION = "beta_root"
@@ -293,6 +294,12 @@ def evaluate_beta_sensitivity(
                                 betas, ht_ref, force_ode)
     ode_rows = ode_existing.to_dict("records")
 
+    def with_identity(frame, column, value):
+        if frame.empty or "identity" not in frame.columns:
+            return frame.iloc[0:0]
+        return frame[frame[column].eq(value) & frame["identity"].astype(str).eq(value_id[value])]
+
+    value_id = {}
     case_context = {}
     for case_key in cases:
         run_dir = resolved_runs[case_key][0]
@@ -302,6 +309,11 @@ def evaluate_beta_sensitivity(
         tc_grid = np.asarray(arrays["tc_grid"], dtype=float)
         alpha_eval = _select_alpha_grid(alpha_grid, max_alpha_points)
         case_context[case_key] = {"tc_grid": tc_grid, "alpha_eval": alpha_eval}
+        # ODE rows are reused only for the same system, scenario and protocol.
+        value_id[case_key] = identity_digest(
+            setup=setup_identity(system, cfg), version=EVAL_VERSION, betas=betas, ht=ht_ref,
+            ode=(ode_rtol, ode_atol), root=(root_xtol, root_rtol), eps=smooth_abs_eps, tc_grid=tc_grid)
+        ode_current = with_identity(ode_existing, "case", case_key)
         del model0
         gc.collect()
         if torch.cuda.is_available():
@@ -309,7 +321,7 @@ def evaluate_beta_sensitivity(
 
         start = time.perf_counter()
         for count, alpha in enumerate(alpha_eval, 1):
-            if not force_ode and _complete_beta_block(ode_existing, betas, case_key, alpha):
+            if not force_ode and _complete_beta_block(ode_current, betas, case_key, alpha):
                 print(f"[ODE RESUME] {case_key} alpha={alpha:.3f}")
                 continue
             ode_rows = [
@@ -343,6 +355,7 @@ def evaluate_beta_sensitivity(
                         if np.isfinite(smooth_cct) and np.isfinite(hard_cct) else np.nan
                     ),
                     "n_post_solves": evaluator.n_post_solves,
+                    "identity": value_id[case_key],
                 })
             pd.DataFrame(ode_rows).to_csv(ode_path, index=False)
             print(f"[ODE] {case_key} {count}/{len(alpha_eval)} alpha={alpha:.3f} "
@@ -350,6 +363,14 @@ def evaluate_beta_sensitivity(
                   f"elapsed={time.perf_counter() - start:.1f}s")
 
     ode_df = pd.DataFrame(ode_rows)
+    # Keep only the selected cases and severities, computed for the current identity.
+    keep = np.zeros(len(ode_df), dtype=bool)
+    for case_key, ctx in case_context.items():
+        keep |= (ode_df["case"].eq(case_key).to_numpy()
+                 & ode_df["identity"].astype(str).eq(value_id[case_key]).to_numpy()
+                 & np.isin(np.round(ode_df["alpha"].to_numpy(float), KEY_DECIMALS),
+                           np.round(ctx["alpha_eval"], KEY_DECIMALS)))
+    ode_df = ode_df[keep].copy()
     ode_df["_alpha_key"] = ode_df["alpha"].map(_float_key)
     ode_df["_beta_key"] = ode_df["beta"].map(_float_key)
     ode_df = (
@@ -375,10 +396,14 @@ def evaluate_beta_sensitivity(
         for run_dir in resolved_runs[case_key]:
             seed = int(run_dir.name[4:])
             run_name = run_dir.name
-            already = model_existing[
-                model_existing.get("case", pd.Series(dtype=str)).eq(case_key)
-                & model_existing.get("run_name", pd.Series(dtype=str)).eq(run_name)
-            ] if not model_existing.empty else pd.DataFrame()
+            run_key = f"{case_key}/{run_name}"
+            # Model rows are reused only for the same checkpoint and ODE reference.
+            value_id[run_key] = identity_digest(model=checkpoint_identity(run_dir, "es_pinn"),
+                                                reference=value_id[case_key])
+            model_existing = model_existing.assign(
+                run_key=model_existing["case"].astype(str) + "/" + model_existing["run_name"].astype(str)
+            ) if not model_existing.empty else model_existing
+            already = with_identity(model_existing, "run_key", run_key)
             if not force_model and all(
                 _complete_beta_block(already, betas, case_key, alpha, run_name)
                 for alpha in alpha_eval
@@ -391,8 +416,11 @@ def evaluate_beta_sensitivity(
             tc_model = np.asarray(arrays.get("tc_model", arrays["tc_grid"]), dtype=float)
             start = time.perf_counter()
             for count, alpha in enumerate(alpha_eval, 1):
+                current_rows = pd.DataFrame(model_rows)
+                if not current_rows.empty and "identity" in current_rows:
+                    current_rows = current_rows[current_rows["identity"].astype(str).eq(value_id[run_key])]
                 if not force_model and _complete_beta_block(
-                    pd.DataFrame(model_rows), betas, case_key, alpha, run_name
+                    current_rows, betas, case_key, alpha, run_name
                 ):
                     print(f"[MODEL RESUME] {case_key} seed={seed} "
                           f"{count}/{len(alpha_eval)} alpha={alpha:.3f}")
@@ -432,6 +460,7 @@ def evaluate_beta_sensitivity(
                             if np.isfinite(model_cct) and np.isfinite(ode_hard) else np.nan
                         ),
                         "n_model_predictions": evaluator.n_predictions,
+                        "identity": value_id[run_key],
                     })
                 pd.DataFrame(model_rows).to_csv(model_path, index=False)
                 print(f"[MODEL] {case_key} seed={seed} {count}/{len(alpha_eval)} "
@@ -442,7 +471,17 @@ def evaluate_beta_sensitivity(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    model_df = pd.DataFrame(model_rows).sort_values(["case", "seed", "alpha", "beta"])
+    model_df = pd.DataFrame(model_rows)
+    keep = np.zeros(len(model_df), dtype=bool)
+    for case_key, paths in resolved_runs.items():
+        alphas = np.round(case_context[case_key]["alpha_eval"], KEY_DECIMALS)
+        for run_dir in paths:
+            run_key = f"{case_key}/{run_dir.name}"
+            keep |= (model_df["case"].eq(case_key).to_numpy()
+                     & model_df["run_name"].eq(run_dir.name).to_numpy()
+                     & model_df["identity"].astype(str).eq(value_id[run_key]).to_numpy()
+                     & np.isin(np.round(model_df["alpha"].to_numpy(float), KEY_DECIMALS), alphas))
+    model_df = model_df[keep].sort_values(["case", "seed", "alpha", "beta"])
     model_df.to_csv(model_path, index=False)
 
     # CCT MAE only. Rows without a finite, uncensored physical boundary are excluded.
@@ -474,23 +513,8 @@ def evaluate_beta_sensitivity(
     return dict(runs=runs, ode=ode_df, model=model_df, summary=summary, by_seed=by_seed)
 
 
-PAPER_RC = {
-    "figure.dpi": 150,
-    "savefig.dpi": 600,
-    "font.family": "serif",
-    "font.serif": ["Times New Roman", "Times", "DejaVu Serif"],
-    "mathtext.fontset": "stix",
-    "font.size": 9.0,
-    "axes.titlesize": 9.6,
-    "axes.labelsize": 9.2,
-    "xtick.labelsize": 8.0,
-    "ytick.labelsize": 8.0,
-    "legend.fontsize": 7.4,
-    "axes.linewidth": 0.75,
-    "lines.linewidth": 1.65,
-    "pdf.fonttype": 42,
-    "ps.fonttype": 42,
-}
+# The paper style of es_pinns.experiments.figures with smaller tick and legend fonts.
+PAPER_RC = {**FIGURE_RC, "xtick.labelsize": 8.0, "ytick.labelsize": 8.0, "legend.fontsize": 7.4}
 
 
 def plot_beta_sensitivity(summary, *, paper_beta: float = 50.0, cases: dict | None = None,

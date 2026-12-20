@@ -13,6 +13,7 @@ Baoli Hao · Chenxi Hu · Ming Zhong · Ren Wang
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
 <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab.svg" alt="Python 3.10+"></a>
 <a href="https://pytorch.org/get-started/locally/"><img src="https://img.shields.io/badge/PyTorch-2.0%2B-ee4c2c.svg" alt="PyTorch 2.0+"></a>
+<a href="https://github.com/baolihao/es-pinns/actions/workflows/tests.yml"><img src="https://github.com/baolihao/es-pinns/actions/workflows/tests.yml/badge.svg" alt="tests"></a>
 
 <!-- When available: [Paper](AAAI proceedings URL) · [Supplement](assets/supplement.pdf) -->
 
@@ -102,7 +103,8 @@ es_pinns/            the library
   training.py        training loops with off-grid validation
   stability.py       smooth margins, CCT root refinement, sensitivities
   metrics.py         trajectory, CCT and stability-map metrics
-  runs.py            run directories and load_run
+  runs.py            run directories, load_run and evaluation-cache identities
+  check_runs.py      which paper runs and outputs are present
   experiments/       computations behind the paper tables and figures
 configs/             one YAML file per experimental setup
 systems/             IEEE 9-, 14- and 30-bus cases

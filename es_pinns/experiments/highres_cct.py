@@ -3,7 +3,8 @@
 For the held-out severities of the dense grid it computes an independently
 root-refined 1 ms reduced-ODE hard-margin CCT, the corresponding ODE
 smooth-margin CCT, and each model's root-refined learned smooth-margin CCT,
-for ES-PINN and the three baselines. The table reports the physical CCT error
+for ES-PINN, the three neural baselines and the bilinear interpolation
+baseline. The table reports the physical CCT error
 against the ODE hard boundary; the smooth-reference error, the smooth-to-hard
 bias and a trajectory-sampling convergence check of the reference are saved
 as diagnostics. The coarse 10 ms dense ODE maps written by
@@ -24,7 +25,10 @@ import torch
 
 from es_pinns.config import load_config
 from es_pinns.experiments import benchmark as protocol
-from es_pinns.runs import load_run_model, seed_runs
+from es_pinns.runs import (
+    checkpoint_identity, identity_digest, load_run_model, read_resume_csv, resumable_rows, seed_runs,
+    setup_identity,
+)
 from es_pinns.stability import HighResolutionModelMargin
 
 SETUP = "case30_restore"
@@ -32,12 +36,14 @@ REFERENCE_VERSION = "highres_physical_cct"
 ANGLE_THRESHOLD_RAD = np.pi
 
 METHOD_SPECS = {
+    "bilinear": {"label": "Bilinear", "method": "bilinear"},
     "vanilla": {"label": "Vanilla", "method": "vanilla_pinn"},
     "xpinn": {"label": "XPINN", "method": "xpinn"},
     "deeponet": {"label": "PI-DeepONet", "method": "pi_deeponet"},
     "ours": {"label": "ES-PINN", "method": "es_pinn"},
 }
-METHOD_ORDER = ["vanilla", "xpinn", "deeponet", "ours"]
+METHOD_ORDER = ["bilinear", "vanilla", "xpinn", "deeponet", "ours"]
+DETERMINISTIC = {"bilinear"}
 SUMMARY_METRICS = [
     "physical_cct_mae_ms", "physical_cct_p95_ms", "physical_cct_max_ms",
     "surrogate_smooth_mae_ms", "surrogate_smooth_p95_ms", "surrogate_smooth_max_ms",
@@ -60,20 +66,28 @@ def _abs_ms(a, b):
 def _mean_std(mean, std, decimals=2):
     if not np.isfinite(mean):
         return "--"
+    if not np.isfinite(std):   # a single deterministic evaluation
+        return f"{mean:.{decimals}f}"
     return f"{mean:.{decimals}f} $\\pm$ {std:.{decimals}f}"
 
 
 class HighResolutionCCT:
     """Root-refined ODE and learned CCTs on the held-out severities."""
 
-    def __init__(self, runs_root, output_dir, coarse_cache_dir, *, seeds=range(5)):
+    def __init__(self, runs_root, output_dir, coarse_cache_dir, *, seeds=range(5),
+                 include_bilinear=True):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.seeds = {int(seed) for seed in seeds}
         self.config = load_config(SETUP)
+        self.runs_root = Path(runs_root)
+        self.methods = [key for key in METHOD_ORDER if include_bilinear or key not in DETERMINISTIC]
         self.runs = {
-            key: list(seed_runs(runs_root, SETUP, METHOD_SPECS[key]["method"], self.seeds).values())
-            for key in METHOD_ORDER
+            # The bilinear baseline has no checkpoint; it shares the evaluation
+            # caches written by the benchmark collector under runs/.
+            key: ([self.runs_root / SETUP / "bilinear" / "seed0"] if key in DETERMINISTIC else
+                  list(seed_runs(runs_root, SETUP, METHOD_SPECS[key]["method"], self.seeds).values()))
+            for key in self.methods
         }
         self._load_coarse_maps(Path(coarse_cache_dir))
 
@@ -90,10 +104,16 @@ class HighResolutionCCT:
     def run_table(self) -> pd.DataFrame:
         return pd.DataFrame([
             {"method": METHOD_SPECS[k]["label"], "seed": int(p.name[4:]), "run_dir": str(p)}
-            for k in METHOD_ORDER for p in self.runs[k]
+            for k in self.methods for p in self.runs[k]
         ])
 
     def _load(self, method_key, run_dir):
+        if method_key in DETERMINISTIC:
+            from es_pinns.experiments.benchmark_tables import load_bilinear
+
+            model, system, cfg = load_bilinear(self.runs_root, self.config)
+            return (model, system, cfg, np.asarray(cfg.alphas, float), np.asarray(cfg.t_clears, float),
+                    Path("-"))
         model, system, cfg, checkpoint = load_run_model(run_dir, METHOD_SPECS[method_key]["method"],
                                                         self.config)
         return (model, system, cfg, np.asarray(cfg.alphas, float), np.asarray(cfg.t_clears, float),
@@ -137,21 +157,34 @@ class HighResolutionCCT:
 
     # -- reference -------------------------------------------------------------
 
+    def _protocol(self):
+        return dict(h_t=protocol.HT_REF_S, ode=(protocol.ODE_RTOL, protocol.ODE_ATOL),
+                    root=(protocol.ROOT_XTOL_S, protocol.ROOT_RTOL),
+                    smooth=(protocol.SMOOTH_BETA, protocol.SMOOTH_ABS_EPS), tc_grid=self.tc_grid)
+
     def ode_reference(self, *, force=False) -> pd.DataFrame:
-        """1 ms root-refined ODE hard and smooth CCT per held-out severity."""
+        """1 ms root-refined ODE hard and smooth CCT per held-out severity.
+
+        Rows are saved one severity at a time and reused only while the
+        system, scenario, coarse brackets and protocol are unchanged.
+        """
         path = self.output_dir / "case30_restore_highres_ode_reference.csv"
-        if path.exists() and not force:
-            saved = pd.read_csv(path)
-            if (len(saved) == len(self.alpha_eval)
-                    and set(np.round(saved["alpha"], 12)) == set(np.round(self.alpha_eval, 12))
-                    and np.allclose(saved["ht_ref_s"], protocol.HT_REF_S)
-                    and saved["reference_version"].eq(REFERENCE_VERSION).all()):
-                print(f"[RESUME] Loaded {path}")
-                self.reference = saved
-                return saved
-        rows = []
+        self.reference_identity = identity_digest(
+            version=REFERENCE_VERSION, setup=setup_identity(self.system, self.cfg),
+            coarse_hard=self.coarse_hard, coarse_smooth=self.coarse_smooth, **self._protocol())
+        keys = {(round(float(a), 12),): self.reference_identity for a in self.alpha_eval}
+        existing = read_resume_csv(path) if not force else pd.DataFrame()
+        if not existing.empty and "alpha" in existing:
+            existing = existing.assign(alpha_key=np.round(existing["alpha"], 12))
+        rows = resumable_rows(existing, keys, ["alpha_key"]).drop(columns="alpha_key", errors="ignore")
+        rows = rows.to_dict("records")
+        done = {round(float(row["alpha"]), 12) for row in rows}
+        if done:
+            print(f"[RESUME] {len(done)}/{len(self.alpha_eval)} severities from {path}")
         start = time.perf_counter()
         for index, alpha in enumerate(self.alpha_eval, 1):
+            if round(float(alpha), 12) in done:
+                continue
             ref = self._ode_cct(alpha, protocol.HT_REF_S)
             hard, smooth = ref["hard_cct_s"], ref["smooth_cct_s"]
             rows.append({
@@ -168,12 +201,15 @@ class HighResolutionCCT:
                 "smooth_bracket_lo_s": ref["smooth_bracket_lo_s"],
                 "smooth_bracket_hi_s": ref["smooth_bracket_hi_s"],
                 "n_post_solves": ref["n_post_solves"],
+                "identity": self.reference_identity,
             })
             pd.DataFrame(rows).to_csv(path, index=False)
             print(f"[ODE-REF] {index}/{len(self.alpha_eval)} alpha={alpha:.3f} "
                   f"hard={hard:.6f} smooth={smooth:.6f} elapsed={time.perf_counter() - start:.1f}s")
-        self.reference = pd.DataFrame(rows)
-        return self.reference
+        reference = pd.DataFrame(rows).sort_values("alpha").reset_index(drop=True)
+        reference.to_csv(path, index=False)
+        self.reference = reference
+        return reference
 
     # -- models ----------------------------------------------------------------
 
@@ -200,41 +236,49 @@ class HighResolutionCCT:
             return None
         return matrix
 
-    def model_ccts(self, *, force=False) -> pd.DataFrame:
-        """Root-refined learned CCT of every run at every held-out severity (resumable)."""
-        path = self.output_dir / "case30_restore_highres_model_cct_per_alpha.csv"
-        resume_columns = ["reference_version", "ht_ref_s", "method_key", "seed", "alpha"]
-        existing = pd.DataFrame(columns=resume_columns)
-        if path.exists() and not force:
-            try:
-                loaded = pd.read_csv(path)
-            except pd.errors.EmptyDataError:
-                loaded = pd.DataFrame()
-            if set(resume_columns).issubset(loaded.columns):
-                existing = loaded[loaded["reference_version"].eq(REFERENCE_VERSION)
-                                  & np.isclose(loaded["ht_ref_s"], protocol.HT_REF_S)].copy()
-            elif not loaded.empty:
-                warnings.warn(f"Ignoring incompatible resume file: {path}")
+    def _run_identity(self, method_key, run_dir):
+        if method_key in DETERMINISTIC:
+            from es_pinns.experiments.benchmark_tables import bilinear_identity
 
-        all_rows = existing.to_dict("records")
+            model = bilinear_identity(self.runs_root, self.config)
+        else:
+            model = checkpoint_identity(run_dir, METHOD_SPECS[method_key]["method"])
+        return identity_digest(model=model, reference=self.reference_identity, **self._protocol())
+
+    def model_ccts(self, *, force=False) -> pd.DataFrame:
+        """Root-refined learned CCT of every selected run at every held-out severity.
+
+        A run's saved rows are reused only if they cover every severity and
+        were computed from the same checkpoint and ODE reference. Rows of runs
+        that are no longer selected are left out of the results.
+        """
+        path = self.output_dir / "case30_restore_highres_model_cct_per_alpha.csv"
+        current = {(key, int(run_dir.name[4:])): self._run_identity(key, run_dir)
+                   for key in self.methods for run_dir in self.runs[key]}
+        existing = read_resume_csv(path) if not force else pd.DataFrame()
+        if not existing.empty and "alpha" in existing:
+            existing = existing[np.isin(np.round(existing["alpha"], 12), np.round(self.alpha_eval, 12))]
+        saved = resumable_rows(existing, current, ["method_key", "seed"])
+
         lookup = self.reference.set_index(np.round(self.reference["alpha"].to_numpy(), 12))
-        for method_key in METHOD_ORDER:
+        frames = []
+        for method_key in self.methods:
             for run_dir in self.runs[method_key]:
                 seed = int(run_dir.name[4:])
                 label = METHOD_SPECS[method_key]["label"]
-                done = existing[existing["method_key"].eq(method_key) & existing["seed"].eq(seed)]
-                if (not force and len(done) == len(self.alpha_eval)
+                done = saved[saved["method_key"].eq(method_key) & saved["seed"].eq(seed)] \
+                    if not saved.empty else saved
+                if (len(done) == len(self.alpha_eval)
                         and set(np.round(done["alpha"], 12)) == set(np.round(self.alpha_eval, 12))):
                     print(f"[RESUME] {label} seed {seed}")
+                    frames.append(done)
                     continue
-                # Remove incomplete rows of this run before recomputing it.
-                all_rows = [row for row in all_rows
-                            if not (row.get("method_key") == method_key and int(row.get("seed", -1)) == seed)]
                 model, _, cfg, _, _, checkpoint = self._load(method_key, run_dir)
                 if not all(getattr(cfg, f) == getattr(self.cfg, f) for f in REFERENCE_FIELDS):
                     raise RuntimeError(f"Reference configuration mismatch in {run_dir}")
                 coarse = self._saved_coarse_model_map(run_dir)
                 start = time.perf_counter()
+                rows = []
                 for index, alpha in enumerate(self.alpha_eval, 1):
                     if coarse is None:
                         # Fallback only when a run has no saved dense evaluation.
@@ -246,7 +290,7 @@ class HighResolutionCCT:
                     model_cct = learned["cct_s"]
                     ref = lookup.loc[round(float(alpha), 12)]
                     ode_hard, ode_smooth = float(ref["ode_hard_cct_s"]), float(ref["ode_smooth_cct_s"])
-                    all_rows.append({
+                    rows.append({
                         "reference_version": REFERENCE_VERSION,
                         "method_key": method_key,
                         "method": label,
@@ -264,17 +308,22 @@ class HighResolutionCCT:
                         "bracket_lo_s": learned["bracket_lo_s"],
                         "bracket_hi_s": learned["bracket_hi_s"],
                         "n_model_predictions": learned["n_predictions"],
+                        "identity": current[(method_key, seed)],
                     })
                     print(f"[MODEL] {label} seed={seed} {index}/{len(self.alpha_eval)} alpha={alpha:.3f} "
-                          f"physical_err={all_rows[-1]['physical_cct_abs_ms']:.3f} ms "
+                          f"physical_err={rows[-1]['physical_cct_abs_ms']:.3f} ms "
                           f"elapsed={time.perf_counter() - start:.1f}s")
-                pd.DataFrame(all_rows).to_csv(path, index=False)
+                frames.append(pd.DataFrame(rows))
+                # Keep other selected runs' saved rows in the resume file.
+                pd.concat([saved] + frames, ignore_index=True).drop_duplicates(
+                    ["method_key", "seed", "alpha"], keep="last").to_csv(path, index=False)
                 del model
                 gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-        results = pd.DataFrame(all_rows).sort_values(["method_key", "seed", "alpha"]).reset_index(drop=True)
+        results = (pd.concat(frames, ignore_index=True)
+                   .sort_values(["method_key", "seed", "alpha"]).reset_index(drop=True))
         results.to_csv(path, index=False)
         self.model_results = results
         return results

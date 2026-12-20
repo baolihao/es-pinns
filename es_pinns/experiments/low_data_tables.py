@@ -36,6 +36,7 @@ from es_pinns.experiments.low_data import (
     safe_batch_size,
 )
 from es_pinns.models.espinn import ESPINN
+from es_pinns.runs import cache_is_current, file_digest, identity_digest, mark_cache, setup_identity
 from es_pinns.models.espinn_moe import ESPINNMoE
 from es_pinns.stability import cct_from_margin_map
 
@@ -236,10 +237,15 @@ class LowDataEvaluation:
             default_loss_weights=(1.0, 1.0, 1.0, 1.0),
         )
 
+    def _reference_identity(self, ft, alpha_grid, tc_grid):
+        return identity_digest(setup=setup_identity(self.system, self.cfg_by_ft[int(ft)]),
+                               alpha=alpha_grid, t_clear=tc_grid)
+
     def _ode_states(self, ft, spec_name, alpha_grid, tc_grid):
         pairs = grid_pairs(alpha_grid, tc_grid)
         path = self.reference_cache_dir / f"ft{ft}_{spec_name}_a{len(alpha_grid)}_tc{len(tc_grid)}.npz"
-        if path.exists():
+        identity = self._reference_identity(ft, alpha_grid, tc_grid)
+        if cache_is_current(path, identity):
             with np.load(path) as saved:
                 if (saved["pairs"].shape == pairs.shape and np.allclose(saved["pairs"], pairs)
                         and {"delta", "omega", "margin"}.issubset(saved.files)):
@@ -248,6 +254,7 @@ class LowDataEvaluation:
         t_ref, delta, omega, margin = ode_reference_states(
             self.system, self.cfg_by_ft[int(ft)], pairs, label=f"ft{ft}/{spec_name}")
         np.savez_compressed(path, pairs=pairs, t=t_ref, delta=delta, omega=omega, margin=margin)
+        mark_cache(path, identity)
         return pairs, t_ref, delta, omega, margin
 
     @staticmethod
@@ -313,18 +320,18 @@ class LowDataEvaluation:
         return pd.DataFrame(rows)
 
     def _evaluate_fault(self, model, model_kind, method, fraction, seed, ft, run_dir, spec_name,
-                        alpha_grid, tc_grid, train_alpha, train_tc):
+                        alpha_grid, tc_grid, train_alpha, train_tc, checkpoint_id):
         cases_path, summary_path = self._case_paths(run_dir, ft, spec_name)
-        if cases_path.exists() and not self.force:
+        # The case table is reused only for the same checkpoint and ODE reference.
+        identity = identity_digest(model=checkpoint_id,
+                                   reference=self._reference_identity(ft, alpha_grid, tc_grid))
+        if cache_is_current(cases_path, identity) and not self.force:
             frame = pd.read_csv(cases_path)
-            required = {"alpha", "t_clear", "is_training_pair", "delta_sse", "delta_n", "omega_sse",
-                        "omega_n", "separation_abs_sum_deg", "separation_n", "model_margin", "ode_margin"}
-            if required.issubset(frame.columns) and len(frame) == len(alpha_grid) * len(tc_grid):
-                if not summary_path.exists():
-                    self._summarize(model_kind, method, fraction, seed, ft, spec_name, frame,
-                                    train_alpha, train_tc).to_csv(summary_path, index=False)
-                print(f"[CACHE] {method}/ft{ft}/{spec_name} <- {cases_path}")
-                return
+            self._summarize(model_kind, method, fraction, seed, ft, spec_name, frame,
+                            train_alpha, train_tc).to_csv(summary_path, index=False)
+            mark_cache(summary_path, identity)
+            print(f"[CACHE] {method}/ft{ft}/{spec_name} <- {cases_path}")
+            return
         pairs, t_eval, ode_delta, ode_omega, ode_margin = self._ode_states(ft, spec_name, alpha_grid, tc_grid)
         if model_kind == "moe":
             def predict(X):
@@ -336,14 +343,16 @@ class LowDataEvaluation:
                                label=f"{method}/ft{ft}/{spec_name}")
         cases_path.parent.mkdir(parents=True, exist_ok=True)
         frame.to_csv(cases_path, index=False)
+        mark_cache(cases_path, identity)
         self._summarize(model_kind, method, fraction, seed, ft, spec_name, frame,
                         train_alpha, train_tc).to_csv(summary_path, index=False)
+        mark_cache(summary_path, identity)
 
-    def _evaluate_specs(self, model, model_kind, method, fraction, seed, ft, run_dir):
+    def _evaluate_specs(self, model, model_kind, method, fraction, seed, ft, run_dir, checkpoint_id):
         train_alpha, train_tc, dense_alpha, dense_tc = nested_dense_grid(self.cfg_by_ft[int(ft)])
         for spec_name, alpha_grid in (("dense_nested", dense_alpha), ("mild_extrap", self.extrap_alpha_grid)):
             self._evaluate_fault(model, model_kind, method, fraction, seed, ft, run_dir, spec_name,
-                                 alpha_grid, dense_tc, train_alpha, train_tc)
+                                 alpha_grid, dense_tc, train_alpha, train_tc, checkpoint_id)
 
     def evaluate(self):
         """Score every checkpoint on every protocol; never trains or overwrites checkpoints."""
@@ -356,10 +365,11 @@ class LowDataEvaluation:
                 for ft in self.cfg_by_ft:
                     model = self._separate_model(ft, *subsets[ft], params_by_ft)
                     run_dir = self.root / "separate" / format_fraction(fraction) / f"seed{seed}" / f"ft{ft}"
-                    model.load(str(_checkpoint(run_dir, "pinn_model_best.pt", "pinn_model.pt")),
-                               restore_data=False)
+                    checkpoint = _checkpoint(run_dir, "pinn_model_best.pt", "pinn_model.pt")
+                    model.load(str(checkpoint), restore_data=False)
                     model.eval()
-                    self._evaluate_specs(model, "separate", "Separate", fraction, seed, ft, run_dir)
+                    self._evaluate_specs(model, "separate", "Separate", fraction, seed, ft, run_dir,
+                                         file_digest(checkpoint))
                     del model
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
@@ -368,11 +378,12 @@ class LowDataEvaluation:
                                         {ft: s[1] for ft, s in subsets.items()},
                                         params_by_ft, delta0_by_ft, omega0_by_ft)
                 run_dir = self.root / "moe" / format_fraction(fraction) / f"seed{seed}"
-                model.load(str(_checkpoint(run_dir, "pinn_moe_model_best.pt", "pinn_moe_model.pt")),
-                           restore_data=False)
+                checkpoint = _checkpoint(run_dir, "pinn_moe_model_best.pt", "pinn_moe_model.pt")
+                model.load(str(checkpoint), restore_data=False)
                 model.eval()
                 for ft in self.cfg_by_ft:
-                    self._evaluate_specs(model, "moe", "MoE", fraction, seed, ft, run_dir)
+                    self._evaluate_specs(model, "moe", "MoE", fraction, seed, ft, run_dir,
+                                         file_digest(checkpoint))
                 del model
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()

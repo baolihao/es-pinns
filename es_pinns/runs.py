@@ -223,6 +223,113 @@ def checkpoint_paths(run_path: str | Path, method: str) -> tuple[Path, Path]:
     return target, (full if full.exists() else target)
 
 
+# ---------------------------------------------------------------------------
+# Cache identities
+# ---------------------------------------------------------------------------
+#
+# Evaluation results are cached so that long collections resume. A cache is
+# reused only while everything that determines its numbers is unchanged: the
+# evaluated checkpoint (by content), the system and fault scenario, the
+# reference it is compared with and the protocol parameters. Each cache file
+# gets a ``<name>.identity`` sidecar holding a digest of these parts;
+# row-based resume files carry the digest in a column instead.
+
+def _identity_default(value):
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, Path):
+        return str(value)
+    if hasattr(value, "__dataclass_fields__"):
+        from dataclasses import asdict
+
+        return asdict(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def identity_digest(**parts) -> str:
+    """Short digest of everything that determines a cached result."""
+    import hashlib
+
+    text = json.dumps(parts, sort_keys=True, default=_identity_default)
+    return hashlib.sha256(text.encode()).hexdigest()[:20]
+
+
+def file_digest(*paths: str | Path) -> str:
+    """Digest of file contents (checkpoints, training arrays, system files)."""
+    import hashlib
+
+    digest = hashlib.sha256()
+    for path in paths:
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+    return digest.hexdigest()[:20]
+
+
+def checkpoint_identity(run_path: str | Path, method: str) -> str:
+    """Content digest of the checkpoint that evaluation loads for a run."""
+    target, _ = checkpoint_paths(run_path, method)
+    return file_digest(target)
+
+
+def setup_identity(system, cfg: FaultConfig) -> str:
+    """Digest of a power system file and fault scenario."""
+    return identity_digest(system=file_digest(system.params_path), cfg=cfg)
+
+
+def resumable_rows(frame, current: dict, key_columns, identity_column="identity"):
+    """Rows of a resume file that still belong to the current selection.
+
+    ``current`` maps a key tuple (values of ``key_columns``, e.g. method and
+    seed) to its current identity. Rows of keys outside ``current``, or written
+    for another identity, are dropped.
+    """
+    import pandas as pd
+
+    if frame is None or frame.empty or identity_column not in frame.columns \
+            or not set(key_columns).issubset(frame.columns):
+        return pd.DataFrame(columns=list(frame.columns) if frame is not None else [])
+    keys = list(frame[list(key_columns)].itertuples(index=False, name=None))
+    keep = [current.get(tuple(_plain(v) for v in key)) == ident
+            for key, ident in zip(keys, frame[identity_column].astype(str))]
+    return frame.loc[keep].reset_index(drop=True)
+
+
+def _plain(value):
+    return value.item() if isinstance(value, np.generic) else value
+
+
+def read_resume_csv(path: str | Path):
+    """A resume CSV, or an empty frame when it is missing or empty."""
+    import pandas as pd
+
+    path = Path(path)
+    if not path.exists():
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+
+
+def _identity_path(cache_path: Path) -> Path:
+    return cache_path.with_name(cache_path.name + ".identity")
+
+
+def cache_is_current(cache_path: str | Path, identity: str) -> bool:
+    """True if ``cache_path`` exists and was written for ``identity``."""
+    cache_path = Path(cache_path)
+    sidecar = _identity_path(cache_path)
+    return cache_path.exists() and sidecar.exists() and sidecar.read_text().strip() == identity
+
+
+def mark_cache(cache_path: str | Path, identity: str) -> None:
+    """Record the identity of a cache file that has just been written."""
+    _identity_path(Path(cache_path)).write_text(identity + "\n")
+
+
 def load_run_arrays(run_path: str | Path, full_checkpoint: str | Path):
     """Training arrays of a run, from the linked ``.npy`` files or the checkpoint."""
     run_path = Path(run_path)

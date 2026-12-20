@@ -621,9 +621,14 @@ def _evaluate_highres_cct(
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    result = pd.DataFrame(rows).sort_values(["variant", "seed", "alpha"]).reset_index(drop=True)
-    result.to_csv(path, index=False)
-    return result
+    result = pd.DataFrame(rows)
+    # Report only the selected runs and severities; rows of other seeds stay in the file.
+    selected = {(variant, _folder_seed(run_dir)) for variant in VARIANT_ORDER
+                for run_dir in resolved_runs[variant]}
+    keep = np.array([(v, int(sd)) in selected for v, sd in zip(result["variant"], result["seed"])], dtype=bool)
+    keep &= np.isin(np.round(result["alpha"].to_numpy(float), 12), np.round(alpha_eval, 12))
+    result.sort_values(["variant", "seed", "alpha"]).to_csv(path, index=False)
+    return result[keep].sort_values(["variant", "seed", "alpha"]).reset_index(drop=True)
 
 
 def _format_mean_std(

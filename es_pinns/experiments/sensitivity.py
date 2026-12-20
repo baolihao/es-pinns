@@ -287,6 +287,13 @@ FIG3_CASES = {
     "case30_ieee": {"label": "IEEE 30-bus", "setup": "case30"},
 }
 
+# The primary benchmark: the 50 held-out severities of the 101-point grid,
+# evaluated for every seed (the relative error quoted in the paper text).
+RESTORE_CASES = {
+    "case30_restore": {"label": "IEEE 30-bus restore", "setup": "case30_restore",
+                       "alphas": np.linspace(0.01, 0.99, 50)},
+}
+
 
 def select_alphas(cfg, arrays, h_max, *, max_points=51, only_finite=True):
     """Severities of a run report that admit a centred difference of step ``h_max``.
@@ -338,7 +345,9 @@ def evaluate_boundary_sensitivity(
     For each case (default: the three Fig. 3 configurations) and seed, the
     implicit slope ``-dM/dalpha / dM/dt_clear`` at the root-refined learned
     boundary is compared with centred differences of independently
-    integrated ODE smooth CCTs (:func:`validate_ode_sensitivity`). ODE roots
+    integrated ODE smooth CCTs (:func:`validate_ode_sensitivity`). A case
+    may fix its severities with an ``"alphas"`` entry (see
+    ``RESTORE_CASES``); otherwise they are taken from the run report. ODE roots
     are cached in ``cache_dir`` and model results in ``output_dir``, so an
     interrupted run resumes.
 
@@ -352,7 +361,10 @@ def evaluate_boundary_sensitivity(
     import torch
 
     from es_pinns.config import fault_config, load_config, system_path
-    from es_pinns.runs import load_run_model, runtime_environment, seed_runs
+    from es_pinns.runs import (
+        cache_is_current, checkpoint_identity, identity_digest, load_run_model, mark_cache,
+        runtime_environment, seed_runs,
+    )
     from es_pinns.system import PowerSystem
 
     cases = FIG3_CASES if cases is None else cases
@@ -376,11 +388,15 @@ def evaluate_boundary_sensitivity(
     context = {}
     for case_key, config in configs.items():
         cfg, system = fault_config(config), PowerSystem(system_path(config))
-        report = resolved_runs[case_key][0] / "report" / "report_arrays.npz"
-        with np.load(report, allow_pickle=True) as data:
-            arrays = {key: np.asarray(data[key]) for key in data.files}
-        alphas = select_alphas(cfg, arrays, max(h_values), max_points=max_alpha_points,
-                               only_finite=only_finite_report_alphas)
+        if "alphas" in cases[case_key]:
+            alphas = np.asarray(cases[case_key]["alphas"], dtype=float)
+        else:
+            # Severities of the run report, as plotted in Fig. 3.
+            report = resolved_runs[case_key][0] / "report" / "report_arrays.npz"
+            with np.load(report, allow_pickle=True) as data:
+                arrays = {key: np.asarray(data[key]) for key in data.files}
+            alphas = select_alphas(cfg, arrays, max(h_values), max_points=max_alpha_points,
+                                   only_finite=only_finite_report_alphas)
         context[case_key] = dict(cfg=cfg, system=system, alphas=alphas)
         print(f"{case_key}: {len(alphas)} severities in [{alphas.min():.3f}, {alphas.max():.3f}]; "
               f"runs={[p.name for p in resolved_runs[case_key]]}")
@@ -427,7 +443,12 @@ def evaluate_boundary_sensitivity(
         for run_dir in paths:
             seed = seed_of(run_dir)
             out_path = output_dir / f"{case_key}__{run_dir.name}__model.csv"
-            if out_path.exists() and not force_model:
+            # Reused only for the same checkpoint, severities and protocol.
+            identity = identity_digest(
+                model=checkpoint_identity(run_dir, "es_pinn"), alphas=smooth["alpha"].to_numpy(),
+                tc_grid=tc_grid, settings=settings, root_xtol=model_root_xtol,
+                min_abs_slope=min_abs_model_margin_slope, event_grid_tol=event_grid_tol)
+            if cache_is_current(out_path, identity) and not force_model:
                 frame = pd.read_csv(out_path)
                 print(f"[MODEL RESUME] {case_key} {run_dir.name}")
             else:
@@ -440,6 +461,7 @@ def evaluate_boundary_sensitivity(
                 ))
                 frame["checkpoint"] = str(checkpoint)
                 frame.to_csv(out_path, index=False)
+                mark_cache(out_path, identity)
                 del model
                 gc.collect()
                 if torch.cuda.is_available():

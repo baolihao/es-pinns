@@ -11,6 +11,7 @@ completed blocks are skipped when the benchmark is rerun.
 
 from __future__ import annotations
 
+import functools
 import json
 import platform
 import time
@@ -233,8 +234,15 @@ class RuntimeBenchmark:
         original_cuda, original_mps = torch.cuda.is_available, torch.backends.mps.is_available
         if self.device == "cpu":
             # ESPINN selects CUDA or MPS automatically; mask both for a CPU pass.
-            torch.cuda.is_available = lambda: False
-            torch.backends.mps.is_available = lambda: False
+            # The stand-ins keep ``__wrapped__``, which torch._dynamo reads on import.
+            def unavailable(original):
+                @functools.wraps(original)
+                def is_available():
+                    return False
+                return is_available
+
+            torch.cuda.is_available = unavailable(original_cuda)
+            torch.backends.mps.is_available = unavailable(original_mps)
         try:
             return load_run_model(self.runs[case], "es_pinn",
                                   load_config(RUNTIME_CASES[case]["setup"]))

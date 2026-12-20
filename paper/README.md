@@ -13,6 +13,12 @@ seed of a training notebook are set in its first cell or through the
 `ES_PINNS_SEED` environment variables, so each run can be submitted as a
 separate batch job. All settings of a setup live in `configs/<setup>.yaml`.
 
+To see which trained runs and evaluation outputs are already present:
+
+```bash
+python -m es_pinns.check_runs
+```
+
 ## Training
 
 | Notebook | Trains | Runs used in the paper |
@@ -26,17 +32,18 @@ separate batch job. All settings of a setup live in `configs/<setup>.yaml`.
 
 | Result | Notebook | Requires |
 | --- | --- | --- |
-| Table 1, method rows (RMSE) | [`evaluation/benchmark`](evaluation/benchmark.ipynb) | ES-PINN and baselines on `case30_restore` |
+| Table 1, method rows (RMSE) | [`evaluation/benchmark`](evaluation/benchmark.ipynb) | ES-PINN and baselines on `case30_restore`; the bilinear baseline needs only the training data |
 | Table 1, method rows (CCT MAE) | [`evaluation/highres_cct`](evaluation/highres_cct.ipynb) | the same runs, and the ODE cache written by `benchmark` |
 | Table 1, ablation rows | [`evaluation/ablation`](evaluation/ablation.ipynb) | ES-PINN and ablations on `case30_restore` |
-| Table 2, CCT-query runtime | [`evaluation/runtime`](evaluation/runtime.ipynb) | ES-PINN on `case9`, `case14`, `case30` |
+| Table 2, CCT-query runtime | [`evaluation/runtime`](evaluation/runtime.ipynb) | ES-PINN on `case30`; run on one allocated CPU core |
 | Table 3, low-data multi-fault | [`evaluation/low_data`](evaluation/low_data.ipynb) | low-data runs |
 | Fig. 2, IEEE 30-bus trajectory | [`figures/make_figures`](figures/make_figures.ipynb) | ES-PINN on `case30_restore`, seed 0 |
 | Fig. 3, stability landscape and CCT curves | [`figures/make_figures`](figures/make_figures.ipynb) | ES-PINN on `case9`, `case14`, `case30`; the inset data of `boundary_sensitivity` |
-| Fig. 3 insets, CCT sensitivity | [`evaluation/boundary_sensitivity`](evaluation/boundary_sensitivity.ipynb) | ES-PINN on `case9`, `case14`, `case30` |
+| Fig. 3 insets and their correlations | [`evaluation/boundary_sensitivity`](evaluation/boundary_sensitivity.ipynb) | ES-PINN on `case9`, `case14`, `case30` |
+| Relative sensitivity error on the restore benchmark (text) | [`evaluation/boundary_sensitivity`](evaluation/boundary_sensitivity.ipynb) | ES-PINN on `case30_restore`, seeds 0-4 |
 | Fig. 4, distilled CCT head | [`figures/make_figures`](figures/make_figures.ipynb) | ES-PINN on `case9`, `case14`, `case30` |
 
-## Supplement
+## Extended version
 
 | Result | Source |
 | --- | --- |
